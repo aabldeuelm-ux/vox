@@ -46,6 +46,7 @@ const DEFAULT_GROQ_CHAT_MODEL = "openai/gpt-oss-20b";
 const DEFAULT_GROQ_VISION_MODEL = "qwen/qwen3.8-27b";
 const DEFAULT_GROQ_STT_MODEL = "whisper-large-v3-turbo";
 const MODELS_CACHE_MS = 10 * 60_000;
+const MODELS_TIMEOUT_MS = 3_000;
 let groqModelsCache = { at: 0, ids: new Set() };
 
 function isConfigured(value) {
@@ -65,7 +66,8 @@ async function groqSupportedModels() {
   if (groqModelsCache.ids.size && now - groqModelsCache.at < MODELS_CACHE_MS) return groqModelsCache.ids;
   try {
     const response = await fetch(GROQ_MODELS_ENDPOINT, {
-      headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}` }
+      headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}` },
+      signal: AbortSignal.timeout(MODELS_TIMEOUT_MS)
     });
     if (!response.ok) return null;
     const data = await response.json();
@@ -92,8 +94,8 @@ function groqErrorInfo(status, bodyText) {
   if (status === 429 || signature.includes("rate_limit") || signature.includes("quota")) {
     return { category: "rate_limit", code: code || "RATE_LIMITED", status: 429, message: "VOX has reached the AI usage limit. Try again later." };
   }
-  if (status === 404 || code === "model_not_found" || signature.includes("does not exist") || signature.includes("do not have access")) {
-    return { category: "model", code: code || "MODEL_UNAVAILABLE", status: 502, message: "The configured AI model is unavailable. VOX switched to a supported model." };
+  if (status === 404 || code === "model_not_found" || code === "model_decommissioned" || signature.includes("model_decommissioned") || signature.includes("does not exist") || signature.includes("do not have access")) {
+    return { category: "model", code: code || "MODEL_UNAVAILABLE", status: 502, message: "The configured AI model is unavailable." };
   }
   if (status === 400 || signature.includes("invalid_request") || signature.includes("image_url") || signature.includes("unsupported")) {
     return { category: "request_format", code: code || "REQUEST_REJECTED", status: 502, message: "The AI provider rejected the request format." };
@@ -164,13 +166,17 @@ function parseGroqJson(content) {
 
 async function groqChatWithModelFallback({ configured, fallback, messages, responseFormat = true, temperature = 0.1 }) {
   const supported = await groqSupportedModels();
-  let model = configuredModel(configured, fallback);
+  const selectedModel = configuredModel(configured, fallback);
+  let model = selectedModel;
   if (supported && supported.size && !supported.has(model) && supported.has(fallback)) model = fallback;
   try {
-    return await groqChatCompletion({ model, messages, responseFormat, temperature });
+    const result = await groqChatCompletion({ model, messages, responseFormat, temperature });
+    return { ...result, fallbackUsed: model !== selectedModel };
   } catch (error) {
-    if (error.groq?.code === "model_not_found" && model !== fallback && (!supported || supported.has(fallback))) {
-      return await groqChatCompletion({ model: fallback, messages, responseFormat, temperature });
+    const retryableModelError = error.groq?.category === "model" && model !== fallback && (!supported || supported.has(fallback));
+    if (retryableModelError) {
+      const result = await groqChatCompletion({ model: fallback, messages, responseFormat, temperature });
+      return { ...result, fallbackUsed: true };
     }
     throw error;
   }
@@ -688,7 +694,7 @@ app.post("/api/analyze-image", async (req, res) => {
   }
 
   try {
-    const { content, model } = await groqChatWithModelFallback({
+    const { content, model, fallbackUsed } = await groqChatWithModelFallback({
       configured: process.env.GROQ_VISION_MODEL,
       fallback: DEFAULT_GROQ_VISION_MODEL,
       responseFormat: false,
@@ -700,7 +706,7 @@ app.post("/api/analyze-image", async (req, res) => {
         ]}
       ]
     });
-    return res.json({ ok: true, task, model, result: parseGroqJson(content) });
+    return res.json({ ok: true, task, model, fallbackUsed, result: parseGroqJson(content) });
   } catch (error) {
     return groqErrorResponse(res, error, "Image analysis");
   }
@@ -769,7 +775,7 @@ async function requestDocumentExplanation({ imageDataUrl, documentText, language
 
   const hasImage = Boolean(imageDataUrl);
   try {
-    const { content, model } = await groqChatWithModelFallback({
+    const { content, model, fallbackUsed } = await groqChatWithModelFallback({
       configured: hasImage ? process.env.GROQ_VISION_MODEL : process.env.GROQ_CHAT_MODEL,
       fallback: hasImage ? DEFAULT_GROQ_VISION_MODEL : DEFAULT_GROQ_CHAT_MODEL,
       responseFormat: !hasImage,
@@ -778,7 +784,7 @@ async function requestDocumentExplanation({ imageDataUrl, documentText, language
         { role: "user", content: userContent }
       ]
     });
-    return { ok: true, source, model, result: normalizeDocumentExplanation(parseGroqJson(content)) };
+    return { ok: true, source, model, fallbackUsed, result: normalizeDocumentExplanation(parseGroqJson(content)) };
   } catch (error) {
     const info = groqFailure(error);
     console.error(`Document explainer: category=${info.category} code=${info.code}`);
@@ -888,7 +894,7 @@ async function callGroqChat({ message, language = "English", history = [], works
       .map(m => ({ role: m.role, content: m.content.slice(0, 3000) }))
     : [];
   try {
-    const { content, model } = await groqChatWithModelFallback({
+    const { content, model, fallbackUsed } = await groqChatWithModelFallback({
       configured: process.env.GROQ_CHAT_MODEL,
       fallback: DEFAULT_GROQ_CHAT_MODEL,
       responseFormat: false,
@@ -899,7 +905,7 @@ async function callGroqChat({ message, language = "English", history = [], works
         { role: "user", content: message.trim().slice(0, 6000) }
       ]
     });
-    return { ok: true, answer: content, model };
+    return { ok: true, answer: content, model, fallbackUsed };
   } catch (error) {
     const info = groqFailure(error);
     console.error(`Groq chat: category=${info.category} code=${info.code}`);

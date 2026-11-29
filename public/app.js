@@ -9,7 +9,7 @@ function cleanRecords(value,fields){return Array.isArray(value)?value.filter(x=>
 const savedReminders=cleanRecords(safeRead('vox.reminders',[]),['id','title','when']);
 const savedContacts=cleanRecords(safeRead('vox.contacts',[]),['id','name','phone']);
 const savedHistories=safeRead('vox.history',{});
-const state={page:'home',docImage:null,docPdf:null,docContext:null,visionImage:null,healthImage:null,stream:null,recorder:null,chunks:[],histories:savedHistories&&typeof savedHistories==='object'&&!Array.isArray(savedHistories)?savedHistories:{},speechRate:.95,reminders:savedReminders,contacts:savedContacts,prefs:safeRead('vox.prefs',{}),chatLast:'',chatBusy:{},lastReplies:{},cloud:{configured:false,authConfigured:false,authProjectConfigured:false,authenticated:false,user:null,ready:false,authCookiePresent:false,sessionDataCookiePresent:false}};
+const state={page:'home',docImage:null,docPdf:null,docContext:null,visionImage:null,healthImage:null,stream:null,recorder:null,chunks:[],histories:savedHistories&&typeof savedHistories==='object'&&!Array.isArray(savedHistories)?savedHistories:{},speechRate:.95,reminders:savedReminders,contacts:savedContacts,prefs:safeRead('vox.prefs',{}),chatLast:'',chatBusy:{},chatControllers:{},historyGenerations:{},lastReplies:{},cloud:{configured:false,authConfigured:false,authProjectConfigured:false,authenticated:false,user:null,ready:false,authCookiePresent:false,sessionDataCookiePresent:false}};
 let cloudSyncTimer=null,cloudBusy=false;
 function cloudActive(){return !!(state.cloud.authenticated&&state.cloud.configured)}
 function toIsoWhen(value){const d=new Date(value);return Number.isNaN(d.getTime())?String(value||''):d.toISOString()}
@@ -33,6 +33,12 @@ const CHAT_CONFIG={
 };
 function cfgFor(workspace){return CHAT_CONFIG[workspace]||CHAT_CONFIG.general}
 function currentHistoryKey(configKey){const cfg=cfgFor(configKey);return cfg.historyKey||configKey}
+function allHistoryKeys(){return [...new Set(Object.values(CHAT_CONFIG).map(cfg=>cfg.historyKey||cfg.workspace))]}
+function setChatBusyUi(historyKey,busy){Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{if(currentHistoryKey(key)!==historyKey)return;const button=$(cfg.send);if(button){button.disabled=busy;if(busy)button.setAttribute('aria-busy','true');else button.removeAttribute('aria-busy')}const log=$(cfg.log);if(log){if(busy)log.setAttribute('aria-busy','true');else log.removeAttribute('aria-busy')}})}
+function renderLogsForHistory(historyKey){Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{if(currentHistoryKey(key)===historyKey)renderHistory(key)})}
+function setVoiceStateForHistory(historyKey,status,hint){Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{if(currentHistoryKey(key)===historyKey)setVoiceState(key,status,hint)})}
+function setLastRepliesForHistory(historyKey,value){Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{if(currentHistoryKey(key)===historyKey)state.lastReplies[key]=value})}
+function invalidateHistory(historyKey){state.chatControllers[historyKey]?.abort();delete state.chatControllers[historyKey];state.chatBusy[historyKey]=false;state.historyGenerations[historyKey]=(state.historyGenerations[historyKey]||0)+1;setChatBusyUi(historyKey,false);setLastRepliesForHistory(historyKey,'')}
 function setFormStatus(configKey,message,stateName='idle'){const cfg=cfgFor(configKey),el=cfg.formStatus&&$(cfg.formStatus);if(!el)return;el.textContent=message;el.dataset.state=stateName}
 function friendlyAiError(error){switch(error?.category){case'authentication':return'The server AI key needs attention.';case'rate_limit':return'The AI usage limit was reached. Try again shortly.';case'model':return'The AI model is unavailable. VOX will use a supported model when possible.';case'network':return'VOX could not reach the AI service. Check the server connection.';case'request_format':return'The AI provider rejected the request format.';case'response_format':return'The AI reply could not be read. Try again.';default:return error?.message||'The AI service is unavailable.'}}
 function setVoiceState(workspace,status,hint){const cfg=cfgFor(workspace),statusEl=$(cfg.status),hintEl=$(cfg.hint);if(statusEl)statusEl.textContent=status;if(hintEl&&hint)hintEl.textContent=hint}
@@ -41,42 +47,45 @@ function historyFor(configKey){const key=currentHistoryKey(configKey);if(!state.
 function saveHistories(){safeWrite('vox.history',state.histories);scheduleCloudSync()}
 function renderHistory(workspace){const cfg=cfgFor(workspace),log=$(cfg.log);if(!log)return;log.textContent='';const history=historyFor(workspace);if(!history.length){addChatBubble(cfg.log,'assistant',cfg.greeting);return}history.slice(-60).forEach(m=>addChatBubble(cfg.log,m.role,m.content))}
 async function sendWorkspaceMessage(configKey='general'){
-  const cfg=cfgFor(configKey),input=$(cfg.input),message=input?input.value.trim():'';
-  if(state.chatBusy[configKey]){setFormStatus(configKey,'A reply is already in progress.','loading');return}
-  if(!message){setFormStatus(configKey,'Type a question first.','error');input?.focus();return}
+  const cfg=cfgFor(configKey),input=$(cfg.input),message=input?input.value.trim():'',historyKey=currentHistoryKey(configKey);
+  if(state.chatBusy[historyKey]){const note='A reply is already in progress.';setFormStatus(configKey,note,'loading');setVoiceState(configKey,note,'Wait for the current answer, then try again.');toast(note);return}
+  if(!message){const note='Type a question first.';setFormStatus(configKey,note,'error');setVoiceState(configKey,note,note);input?.focus();return}
   if(input)input.value='';
-  const sendButton=$(cfg.send),log=$(cfg.log);
-  state.chatBusy[configKey]=true;
-  if(sendButton){sendButton.disabled=true;sendButton.setAttribute('aria-busy','true')}
-  if(log)log.setAttribute('aria-busy','true');
+  const controller=new AbortController(),generation=state.historyGenerations[historyKey]||0;
+  state.chatBusy[historyKey]=true;state.chatControllers[historyKey]=controller;
+  setChatBusyUi(historyKey,true);
   setFormStatus(configKey,'VOX is thinking…','loading');
-  setVoiceState(configKey,'VOX is thinking…','Waiting for the server AI service. Typing remains available.');
+  setVoiceStateForHistory(historyKey,'VOX is thinking…','Waiting for the server AI service. Typing remains available.');
   const history=historyFor(configKey);
-  addChatBubble(cfg.log,'user',message);
   history.push({role:'user',content:message});if(history.length>60)history.splice(0,history.length-60);saveHistories();
+  renderLogsForHistory(historyKey);
   try{
-    const r=await fetch('/api/assistant',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message,language:$('#language').value,history:history.slice(-9,-1),workspace:cfg.workspace})});
+    const r=await fetch('/api/assistant',{method:'POST',headers:{'Content-Type':'application/json'},signal:controller.signal,body:JSON.stringify({message,language:$('#language').value,history:history.slice(-9,-1),workspace:cfg.workspace})});
     const d=await r.json().catch(()=>({}));
     if(!r.ok){const error=new Error(d.error||'Request failed');error.code=d.code;error.category=d.category;throw error}
     const answer=String(d.answer||'').trim();if(!answer){const error=new Error('The AI service returned an empty reply.');error.category='response_format';throw error}
-    addChatBubble(cfg.log,'assistant',answer);
+    if(generation!==(state.historyGenerations[historyKey]||0))return;
     history.push({role:'assistant',content:answer});if(history.length>60)history.splice(0,history.length-60);saveHistories();
-    state.chatLast=answer;state.lastReplies[configKey]=answer;if($('#autoSpeak')?.checked)speak(answer);
-    setVoiceState(configKey,'VOX is ready',`Answered by the ${d.workspace||cfg.workspace} workspace. You can type or speak again.`);
+    renderLogsForHistory(historyKey);
+    state.chatLast=answer;setLastRepliesForHistory(historyKey,answer);if($('#autoSpeak')?.checked&&!controller.signal.aborted)speak(answer);
+    setVoiceStateForHistory(historyKey,'VOX is ready',`Answered by the ${d.workspace||cfg.workspace} workspace. You can type or speak again.`);
     setFormStatus(configKey,'Reply ready. Ask another question when you are ready.','success');
   }catch(error){
+    if(controller.signal.aborted||generation!==(state.historyGenerations[historyKey]||0))return;
     const detail=friendlyAiError(error);
-    addChatBubble(cfg.log,'assistant',`VOX could not answer that just now. ${detail}`);
-    setVoiceState(configKey,'AI unavailable',detail);
+    Object.entries(CHAT_CONFIG).forEach(([key,chatCfg])=>{if(currentHistoryKey(key)===historyKey)addChatBubble(chatCfg.log,'assistant',`VOX could not answer that just now. ${detail}`)});
+    setVoiceStateForHistory(historyKey,'AI unavailable',detail);
     setFormStatus(configKey,detail,'error');
     toast(detail);
   }finally{
-    state.chatBusy[configKey]=false;
-    if(sendButton){sendButton.disabled=false;sendButton.removeAttribute('aria-busy')}
-    if(log)log.removeAttribute('aria-busy');
+    if(state.chatControllers[historyKey]===controller){
+      delete state.chatControllers[historyKey];
+      state.chatBusy[historyKey]=false;
+      setChatBusyUi(historyKey,false);
+    }
   }
 }
-function clearWorkspaceHistory(configKey){const cfg=cfgFor(configKey),key=currentHistoryKey(configKey);state.histories[key]=[];saveHistories();renderHistory(configKey);setVoiceState(configKey,'VOX is ready',`${key} history cleared from this device${cloudActive()?' and your Neon account':''}.`);setFormStatus(configKey,`${key} conversation cleared.`,'success');toast(`${key} history cleared.`)}
+function clearWorkspaceHistory(configKey){const key=currentHistoryKey(configKey);invalidateHistory(key);state.histories[key]=[];saveHistories();renderLogsForHistory(key);setVoiceStateForHistory(key,'VOX is ready',`${key} history cleared from this device${cloudActive()?' and your Neon account':''}.`);setFormStatus(configKey,`${key} conversation cleared.`,'success');toast(`${key} history cleared.`)}
 const SpeechRec=window.SpeechRecognition||window.webkitSpeechRecognition;
 let recognition=null,recognitionActive=false,activeVoiceWorkspace='general',activeRecordingWorkspace='general',activeDictationInput=null;
 if(SpeechRec){
@@ -234,10 +243,10 @@ $('#contactClearAll').onclick=()=>{if(!state.contacts.length){toast('There are n
 $('#saveSettings').onclick=()=>{state.prefs={profile:$('#profile').value,rate:$('#speechRate').value,large:$('#largeText').checked,contrast:$('#highContrast').checked,motion:$('#reduceMotion').checked,autoSpeak:$('#autoSpeak').checked,language:$('#language').value};safeWrite('vox.prefs',state.prefs);applyPrefs();scheduleCloudSync();toast(`Accessibility preferences saved ${cloudActive()?'to your Neon account and this device':'in this browser'}.`)};
 function applyPrefs(){const p=state.prefs;document.body.classList.toggle('large-text',!!p.large);document.body.classList.toggle('high-contrast',!!p.contrast);document.body.classList.toggle('reduce-motion',!!p.motion);document.body.classList.toggle('profile-blind',p.profile==='blind');document.body.classList.toggle('profile-elderly',p.profile==='elderly');$('#profileName').textContent=p.profile==='blind'?'Voice-first profile':p.profile==='elderly'?'Simplified profile':'Your companion';$('#profileMode').textContent=p.profile==='blind'?'Blind / low vision':p.profile==='elderly'?'Elderly / simplified':'Standard experience';$('#profile').value=p.profile||'standard';$('#speechRate').value=p.rate||.95;$('#largeText').checked=!!p.large;$('#highContrast').checked=!!p.contrast;$('#reduceMotion').checked=!!p.motion;$('#autoSpeak').checked=!!p.autoSpeak;if(p.language)$('#language').value=p.language}applyPrefs();
 $('#language').addEventListener('change',()=>{state.prefs.language=$('#language').value;safeWrite('vox.prefs',state.prefs);scheduleCloudSync()});
-$('#clearAllLocal').onclick=async()=>{const cloud=cloudActive();if(!confirm(cloud?'Delete all VOX data from this device and your Neon account? This cannot be undone.':'Delete all VOX data saved in this browser?'))return;let cloudDeleted=false;if(cloud){try{const r=await fetch('/api/state',{method:'DELETE'});cloudDeleted=r.ok;if(!r.ok){const d=await r.json().catch(()=>({}));toast(d.error||'Neon data could not be deleted.')}}catch{toast('Neon data could not be deleted.')}}clearTimeout(cloudSyncTimer);['vox.reminders','vox.contacts','vox.history','vox.prefs','vox.theme'].forEach(k=>localStorage.removeItem(k));state.reminders=[];state.contacts=[];state.histories={};state.prefs={};state.chatLast='';state.lastReplies={};state.cloud.ready=false;document.body.classList.remove('light');applyPrefs();renderReminders();renderContacts();Object.keys(CHAT_CONFIG).forEach(renderHistory);updateCloudUi();toast(cloud&&cloudDeleted?'All VOX data was deleted from your Neon account and this device.':'All VOX data was deleted from this device.')};
+$('#clearAllLocal').onclick=async()=>{const cloud=cloudActive();if(!confirm(cloud?'Delete all VOX data from this device and your Neon account? This cannot be undone.':'Delete all VOX data saved in this browser?'))return;let cloudDeleted=false;if(cloud){try{const r=await fetch('/api/state',{method:'DELETE'});cloudDeleted=r.ok;if(!r.ok){const d=await r.json().catch(()=>({}));toast(d.error||'Neon data could not be deleted.')}}catch{toast('Neon data could not be deleted.')}}clearTimeout(cloudSyncTimer);['vox.reminders','vox.contacts','vox.history','vox.prefs','vox.theme'].forEach(k=>localStorage.removeItem(k));state.reminders=[];state.contacts=[];allHistoryKeys().forEach(invalidateHistory);state.histories={};state.prefs={};state.chatLast='';state.lastReplies={};state.cloud.ready=false;document.body.classList.remove('light');applyPrefs();renderReminders();renderContacts();Object.keys(CHAT_CONFIG).forEach(renderHistory);updateCloudUi();toast(cloud&&cloudDeleted?'All VOX data was deleted from your Neon account and this device.':'All VOX data was deleted from this device.')};
 
 function updateCloudUi(){const active=cloudActive(),stale=!!(!active&&(state.cloud.authCookiePresent||state.cloud.sessionDataCookiePresent)),chip=$('#storageChip'),el=$('#cloudState'),signIn=$('#authSignIn'),signUp=$('#authSignUp'),signOut=$('#authSignOut'),upload=$('#cloudUpload'),reload=$('#cloudReload');if(chip){chip.textContent=active?'Storage: Neon account':'Storage: local only';chip.classList.toggle('offline',!active)}if(el){if(active)el.textContent=`Neon cloud storage is active for ${state.cloud.user?.email||state.cloud.user?.name||'your account'}. Changes sync automatically.`;else if(stale)el.textContent='A stale Neon sign-in cookie is present in this browser. Local storage is active; choose “Clear stale sign-in” to remove it.';else if(state.cloud.authConfigured&&state.cloud.authProjectConfigured===false)el.textContent='Neon Auth has no project configuration for this database branch. Re-enable Managed Better Auth in the Neon Console, then copy the current Auth URL and restart VOX. Local storage is active.';else if(state.cloud.configured&&!state.cloud.authConfigured)el.textContent='DATABASE_URL is configured, but Neon sign-in is not. Local mode is active; add NEON_AUTH_BASE_URL and NEON_AUTH_COOKIE_SECRET to enable sync.';else if(!state.cloud.configured)el.textContent='Local storage is active. Add DATABASE_URL and Neon Auth settings on the server to enable per-account sync.';else el.textContent='Neon is configured but not signed in. Local mode is active.'}if(signIn)signIn.classList.toggle('hidden',active);if(signUp)signUp.classList.toggle('hidden',active);if(signOut){signOut.classList.toggle('hidden',!(active||stale));signOut.textContent=stale?'Clear stale sign-in':'Sign out'}if(upload)upload.classList.toggle('hidden',!active);if(reload)reload.classList.toggle('hidden',!active)}
-function applyCloudState(cloudState){const src=cloudState&&typeof cloudState==='object'?cloudState:{};const prefs=src.settings&&typeof src.settings==='object'?{...src.settings}:{};const theme=prefs.theme==='light'?'light':'dark';delete prefs.theme;state.prefs=prefs;if(src.profile?.profile&&!state.prefs.profile)state.prefs.profile=src.profile.profile;localStorage.setItem('vox.theme',theme);document.body.classList.toggle('light',theme==='light');state.reminders=cleanRecords((Array.isArray(src.reminders)?src.reminders:[]).map(r=>({...r,when:toLocalInput(r.when)})),['id','title','when']).slice(0,200);state.contacts=cleanRecords(Array.isArray(src.contacts)?src.contacts:[],['id','name','phone']).slice(0,200);const histories={},seen=new Set();Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{const ws=cfg.historyKey||key;if(seen.has(ws))return;seen.add(ws);histories[ws]=cleanRecords(Array.isArray(src.histories?.[ws])?src.histories[ws]:[],['role','content']).slice(-60).map(m=>({role:m.role,content:m.content}))});state.histories=histories;persistLocal();applyPrefs();renderReminders();renderContacts();Object.keys(CHAT_CONFIG).forEach(renderHistory);updateCloudUi()}
+function applyCloudState(cloudState){const src=cloudState&&typeof cloudState==='object'?cloudState:{};const prefs=src.settings&&typeof src.settings==='object'?{...src.settings}:{};const theme=prefs.theme==='light'?'light':'dark';delete prefs.theme;state.prefs=prefs;if(src.profile?.profile&&!state.prefs.profile)state.prefs.profile=src.profile.profile;localStorage.setItem('vox.theme',theme);document.body.classList.toggle('light',theme==='light');state.reminders=cleanRecords((Array.isArray(src.reminders)?src.reminders:[]).map(r=>({...r,when:toLocalInput(r.when)})),['id','title','when']).slice(0,200);state.contacts=cleanRecords(Array.isArray(src.contacts)?src.contacts:[],['id','name','phone']).slice(0,200);const histories={},seen=new Set();Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{const ws=cfg.historyKey||key;if(seen.has(ws))return;seen.add(ws);histories[ws]=cleanRecords(Array.isArray(src.histories?.[ws])?src.histories[ws]:[],['role','content']).slice(-60).map(m=>({role:m.role,content:m.content}))});allHistoryKeys().forEach(invalidateHistory);state.histories=histories;persistLocal();applyPrefs();renderReminders();renderContacts();Object.keys(CHAT_CONFIG).forEach(renderHistory);updateCloudUi()}
 async function pullCloudState(notify=true){const r=await fetch('/api/state',{cache:'no-store'});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Neon data could not be loaded.');state.cloud.ready=true;applyCloudState(d.state);if(notify)toast('Neon cloud data loaded on this device.')}
 async function pushCloudState(notify=true){if(!cloudActive()||!state.cloud.ready)return;if(cloudBusy){scheduleCloudSync();return}cloudBusy=true;try{const r=await fetch('/api/state',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(snapshotForCloud())});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Neon data could not be saved.');if(notify)toast('VOX data saved to your Neon account.')}catch(e){toast(e.message)}finally{cloudBusy=false}}
 async function refreshCloud(options={}){try{const r=await fetch('/api/session',{cache:'no-store'}),d=await r.json();const sameUser=state.cloud.ready&&state.cloud.authenticated&&state.cloud.user?.id===d.user?.id;state.cloud={configured:!!d.databaseConfigured,authConfigured:!!d.authConfigured,authProjectConfigured:!!d.authProjectConfigured,authenticated:!!d.authenticated&&!!d.databaseConfigured,user:d.authenticated?d.user:null,ready:sameUser,authCookiePresent:!!d.authCookiePresent,sessionDataCookiePresent:!!d.sessionDataCookiePresent};if(cloudActive()&&(options.pull||!sameUser))await pullCloudState(options.silent!==true);updateCloudUi();return d}catch{state.cloud.ready=false;updateCloudUi();throw Error('Neon status is unavailable. Check that the VOX server is running.')}}
