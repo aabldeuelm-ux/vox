@@ -47,7 +47,33 @@ const DEFAULT_GROQ_VISION_MODEL = "qwen/qwen3.8-27b";
 const DEFAULT_GROQ_STT_MODEL = "whisper-large-v3-turbo";
 const MODELS_CACHE_MS = 10 * 60_000;
 const MODELS_TIMEOUT_MS = 3_000;
+const MODELS_BACKOFF_BASE_MS = 30_000;
+const MODELS_BACKOFF_MAX_MS = 5 * 60_000;
 let groqModelsCache = { at: 0, ids: new Set() };
+let groqModelsFailure = { attempts: 0, until: 0 };
+let groqModelsRefresh = null;
+
+const AI_ERROR_META = Object.freeze({
+  AUTHENTICATION_FAILED: { category: "authentication", status: 502, message: "AI provider authentication failed. Check the server-side GROQ_API_KEY." },
+  RATE_LIMITED: { category: "rate_limit", status: 429, message: "VOX has reached the AI usage limit. Try again later." },
+  MODEL_UNAVAILABLE: { category: "model", status: 502, message: "The configured AI model is unavailable." },
+  REQUEST_REJECTED: { category: "request_format", status: 502, message: "The AI provider rejected the request format." },
+  PROVIDER_UNAVAILABLE: { category: "provider", status: 502, message: "The AI provider is temporarily unavailable." },
+  AI_PROVIDER_ERROR: { category: "provider", status: 502, message: "AI provider request failed." },
+  NETWORK_ERROR: { category: "network", status: 502, message: "VOX could not reach the AI provider. Check server network access." },
+  EMPTY_RESPONSE: { category: "provider", status: 502, message: "AI provider returned an empty response." },
+  INVALID_JSON: { category: "response_format", status: 502, message: "AI provider returned an invalid response format." }
+});
+const ALLOWED_AI_ERROR_CODES = new Set(Object.keys(AI_ERROR_META));
+const AI_ERROR_DEFAULTS = Object.freeze({
+  authentication: "AUTHENTICATION_FAILED",
+  rate_limit: "RATE_LIMITED",
+  model: "MODEL_UNAVAILABLE",
+  request_format: "REQUEST_REJECTED",
+  provider: "AI_PROVIDER_ERROR",
+  network: "NETWORK_ERROR",
+  response_format: "INVALID_JSON"
+});
 
 function isConfigured(value) {
   return typeof value === "string" && Boolean(value.trim()) && !PLACEHOLDER_VALUES.has(value.trim().toLowerCase());
@@ -60,55 +86,77 @@ function configuredModel(value, fallback) {
   return isConfigured(value) ? String(value).trim() : fallback;
 }
 
-async function groqSupportedModels() {
-  if (!groqReady()) return null;
-  const now = Date.now();
-  if (groqModelsCache.ids.size && now - groqModelsCache.at < MODELS_CACHE_MS) return groqModelsCache.ids;
+async function refreshGroqModels() {
   try {
     const response = await fetch(GROQ_MODELS_ENDPOINT, {
       headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}` },
       signal: AbortSignal.timeout(MODELS_TIMEOUT_MS)
     });
-    if (!response.ok) return null;
+    if (!response.ok) throw new Error("model catalog unavailable");
     const data = await response.json();
     const ids = new Set((data.data || []).map(model => model.id).filter(Boolean));
-    groqModelsCache = { at: now, ids };
+    if (!ids.size) throw new Error("model catalog empty");
+    groqModelsCache = { at: Date.now(), ids };
+    groqModelsFailure = { attempts: 0, until: 0 };
     return ids;
   } catch {
+    const attempts = Math.min(groqModelsFailure.attempts + 1, 5);
+    const delay = Math.min(MODELS_BACKOFF_BASE_MS * (2 ** (attempts - 1)), MODELS_BACKOFF_MAX_MS);
+    groqModelsFailure = { attempts, until: Date.now() + delay };
     return null;
   }
 }
 
+async function groqSupportedModels() {
+  if (!groqReady()) return null;
+  const now = Date.now();
+  if (groqModelsCache.ids.size && now - groqModelsCache.at < MODELS_CACHE_MS) return groqModelsCache.ids;
+  if (now < groqModelsFailure.until) return null;
+  if (!groqModelsRefresh) {
+    groqModelsRefresh = refreshGroqModels().finally(() => {
+      groqModelsRefresh = null;
+    });
+  }
+  return groqModelsRefresh;
+}
+
+function aiFailure(category, code) {
+  const fallbackCode = AI_ERROR_DEFAULTS[category] || "AI_PROVIDER_ERROR";
+  const safeCode = ALLOWED_AI_ERROR_CODES.has(code) ? code : fallbackCode;
+  const meta = AI_ERROR_META[safeCode];
+  return { category: meta.category, code: safeCode, status: meta.status, message: meta.message };
+}
+
 function groqErrorInfo(status, bodyText) {
-  let code = null;
+  let providerCode = null;
   let providerMessage = "";
   try {
     const data = JSON.parse(bodyText);
-    code = data?.error?.code || null;
+    providerCode = data?.error?.code || null;
     providerMessage = String(data?.error?.message || "");
   } catch {}
-  const signature = `${code || ""} ${providerMessage}`.toLowerCase();
+  const signature = `${providerCode || ""} ${providerMessage}`.toLowerCase();
   if (status === 401 || signature.includes("invalid_api_key") || signature.includes("invalid authorization")) {
-    return { category: "authentication", code: code || "AUTHENTICATION_FAILED", status: 502, message: "AI provider authentication failed. Check the server-side GROQ_API_KEY." };
+    return aiFailure("authentication", "AUTHENTICATION_FAILED");
   }
   if (status === 429 || signature.includes("rate_limit") || signature.includes("quota")) {
-    return { category: "rate_limit", code: code || "RATE_LIMITED", status: 429, message: "VOX has reached the AI usage limit. Try again later." };
+    return aiFailure("rate_limit", "RATE_LIMITED");
   }
-  if (status === 404 || code === "model_not_found" || code === "model_decommissioned" || signature.includes("model_decommissioned") || signature.includes("does not exist") || signature.includes("do not have access")) {
-    return { category: "model", code: code || "MODEL_UNAVAILABLE", status: 502, message: "The configured AI model is unavailable." };
+  if (status === 404 || providerCode === "model_not_found" || providerCode === "model_decommissioned" || signature.includes("model_decommissioned") || signature.includes("does not exist") || signature.includes("do not have access")) {
+    return aiFailure("model", "MODEL_UNAVAILABLE");
   }
   if (status === 400 || signature.includes("invalid_request") || signature.includes("image_url") || signature.includes("unsupported")) {
-    return { category: "request_format", code: code || "REQUEST_REJECTED", status: 502, message: "The AI provider rejected the request format." };
+    return aiFailure("request_format", "REQUEST_REJECTED");
   }
-  if (status >= 500) {
-    return { category: "provider", code: code || "PROVIDER_UNAVAILABLE", status: 502, message: "The AI provider is temporarily unavailable." };
-  }
-  return { category: "provider", code: code || "AI_PROVIDER_ERROR", status: 502, message: "AI provider request failed." };
+  if (status >= 500) return aiFailure("provider", "PROVIDER_UNAVAILABLE");
+  return aiFailure("provider", "AI_PROVIDER_ERROR");
 }
 
 function groqFailure(error) {
-  if (error?.groq) return error.groq;
-  return { category: "network", code: "NETWORK_ERROR", status: 502, message: "VOX could not reach the AI provider. Check server network access." };
+  const info = error?.groq;
+  if (!info) return aiFailure("network", "NETWORK_ERROR");
+  const category = ALLOWED_AI_ERROR_CODES.has(info.code) ? AI_ERROR_META[info.code].category : (Object.prototype.hasOwnProperty.call(AI_ERROR_DEFAULTS, info.category) ? info.category : "provider");
+  return aiFailure(category, ALLOWED_AI_ERROR_CODES.has(info.code) ? info.code : AI_ERROR_DEFAULTS[category]);
 }
 
 function groqErrorResponse(res, error, context) {
@@ -132,7 +180,7 @@ async function groqChatCompletion({ model, messages, responseFormat = true, temp
     });
   } catch {
     const error = new Error("AI provider network error");
-    error.groq = { category: "network", code: "NETWORK_ERROR", status: 502, message: "VOX could not reach the AI provider. Check server network access." };
+    error.groq = aiFailure("network", "NETWORK_ERROR");
     throw error;
   }
   if (!response.ok) {
@@ -144,13 +192,13 @@ async function groqChatCompletion({ model, messages, responseFormat = true, temp
   let payload;
   try { payload = await response.json(); } catch {
     const error = new Error("AI provider response error");
-    error.groq = { category: "network", code: "NETWORK_ERROR", status: 502, message: "VOX could not reach the AI provider. Check server network access." };
+    error.groq = aiFailure("network", "NETWORK_ERROR");
     throw error;
   }
   const content = payload.choices?.[0]?.message?.content;
   if (!content) {
     const error = new Error("AI provider returned an empty response");
-    error.groq = { category: "provider", code: "EMPTY_RESPONSE", status: 502, message: "AI provider returned an empty response." };
+    error.groq = aiFailure("provider", "EMPTY_RESPONSE");
     throw error;
   }
   return { content, model: payload.model || model };
@@ -159,7 +207,7 @@ async function groqChatCompletion({ model, messages, responseFormat = true, temp
 function parseGroqJson(content) {
   try { return extractJson(content); } catch {
     const error = new Error("AI provider returned invalid JSON");
-    error.groq = { category: "response_format", code: "INVALID_JSON", status: 502, message: "AI provider returned an invalid response format." };
+    error.groq = aiFailure("response_format", "INVALID_JSON");
     throw error;
   }
 }
