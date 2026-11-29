@@ -38,7 +38,7 @@ function setChatBusyUi(historyKey,busy){Object.entries(CHAT_CONFIG).forEach(([ke
 function renderLogsForHistory(historyKey){Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{if(currentHistoryKey(key)===historyKey)renderHistory(key)})}
 function setVoiceStateForHistory(historyKey,status,hint){Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{if(currentHistoryKey(key)===historyKey)setVoiceState(key,status,hint)})}
 function setLastRepliesForHistory(historyKey,value){Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{if(currentHistoryKey(key)===historyKey)state.lastReplies[key]=value})}
-function invalidateHistory(historyKey){state.chatControllers[historyKey]?.abort();delete state.chatControllers[historyKey];state.chatBusy[historyKey]=false;state.historyGenerations[historyKey]=(state.historyGenerations[historyKey]||0)+1;setChatBusyUi(historyKey,false);setLastRepliesForHistory(historyKey,'');setFormStatusForHistory(historyKey,'','idle')}
+function invalidateHistory(historyKey){const hadPendingReply=!!state.chatControllers[historyKey];state.chatControllers[historyKey]?.abort();delete state.chatControllers[historyKey];state.chatBusy[historyKey]=false;state.historyGenerations[historyKey]=(state.historyGenerations[historyKey]||0)+1;setChatBusyUi(historyKey,false);setLastRepliesForHistory(historyKey,'');setFormStatusForHistory(historyKey,'','idle');if(hadPendingReply&&!recognitionActive&&state.recorder?.state!=='recording'&&state.recorder?.state!=='paused')setVoiceStateForHistory(historyKey,'VOX is ready','Choose how you want to communicate.')}
 function setFormStatus(configKey,message,stateName='idle'){const cfg=cfgFor(configKey),el=cfg.formStatus&&$(cfg.formStatus);if(!el)return;el.textContent=message;el.dataset.state=stateName}
 function setFormStatusForHistory(historyKey,message,stateName='idle'){Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{if(currentHistoryKey(key)===historyKey)setFormStatus(key,message,stateName)})}
 function friendlyAiError(error){switch(error?.category){case'authentication':return'The server AI key needs attention.';case'rate_limit':return'The AI usage limit was reached. Try again shortly.';case'model':return'The AI model is unavailable. VOX will use a supported model when possible.';case'network':return'VOX could not reach the AI service. Check the server connection.';case'request_format':return'The AI provider rejected the request format.';case'response_format':return'The AI reply could not be read. Try again.';default:return error?.message||'The AI service is unavailable.'}}
@@ -88,41 +88,46 @@ async function sendWorkspaceMessage(configKey='general'){
 }
 function clearWorkspaceHistory(configKey){const key=currentHistoryKey(configKey);invalidateHistory(key);state.histories[key]=[];saveHistories();renderLogsForHistory(key);setVoiceStateForHistory(key,'VOX is ready',`${key} history cleared from this device${cloudActive()?' and your Neon account':''}.`);setFormStatus(configKey,`${key} conversation cleared.`,'success');toast(`${key} history cleared.`)}
 const SpeechRec=window.SpeechRecognition||window.webkitSpeechRecognition;
-let recognition=null,recognitionActive=false,activeVoiceWorkspace='general',activeRecordingWorkspace='general',activeDictationInput=null;
+let recognition=null,recognitionActive=false,activeVoiceWorkspace='general',activeRecordingWorkspace='general',activeDictationInput=null,activeVoiceSession=null;
 if(SpeechRec){
   recognition=new SpeechRec();recognition.interimResults=false;recognition.continuous=false;
   recognition.onstart=()=>{recognitionActive=true;setVoiceState(activeVoiceWorkspace,'Listening…','Speak clearly. If this fails, type your request instead.')};
-  recognition.onresult=e=>{const text=e.results?.[0]?.[0]?.transcript;if(!text)return;if(activeDictationInput){const target=$(activeDictationInput);if(target)target.value=(target.value?`${target.value} `:'')+text;activeDictationInput=null;toast('Dictated into the message box. Review it before any action.');return}const cfg=cfgFor(activeVoiceWorkspace),input=$(cfg.input);if(text&&input){input.value=text;sendWorkspaceMessage(activeVoiceWorkspace)}};
+  recognition.onresult=e=>{const text=e.results?.[0]?.[0]?.transcript;if(!text)return;const session=activeVoiceSession;if(session&&session.generation!==(state.historyGenerations[session.historyKey]||0)){setVoiceState(session.workspace,'Input discarded','The conversation changed while listening. Please try again.');toast('Voice input was discarded because the conversation changed.');return}if(activeDictationInput){const target=$(activeDictationInput);if(target)target.value=(target.value?`${target.value} `:'')+text;activeDictationInput=null;toast('Dictated into the message box. Review it before any action.');return}const workspace=session?.workspace||activeVoiceWorkspace,cfg=cfgFor(workspace),input=$(cfg.input);if(text&&input){input.value=text;sendWorkspaceMessage(workspace)}};
   recognition.onerror=e=>{const messages={'not-allowed':'Microphone permission was denied. Type your request instead.','service-not-allowed':'Microphone service is blocked. Type your request instead.','no-speech':'No speech was detected. Try again or type.','audio-capture':'No microphone was found. Type your request instead.','network':'Speech recognition needs a network connection. Type your request instead.','aborted':'Listening stopped. Type or try again.'};const hint=messages[e.error]||`Speech input failed (${e.error}). Type your request instead.`;setVoiceState(activeVoiceWorkspace,'Voice input stopped',hint);toast(hint)};
   recognition.onend=()=>{recognitionActive=false;activeDictationInput=null;setVoiceState(activeVoiceWorkspace,'VOX is ready','Choose how you want to communicate.')};
 }
 function startSpeech(workspace='general',dictationInput=null){
-  activeVoiceWorkspace=workspace;activeDictationInput=dictationInput;
+  const historyKey=currentHistoryKey(workspace);
+  activeVoiceWorkspace=workspace;activeDictationInput=dictationInput;activeVoiceSession={workspace,historyKey,generation:state.historyGenerations[historyKey]||0,dictationInput};
   if(!recognition){setVoiceState(workspace,'Voice input unavailable','Browser speech recognition is not supported here. Use Record audio or type instead.');toast('Browser speech recognition is not supported here. Use Record audio or type instead.');return}
   recognition.lang=SPEECH_LANGS[$('#language').value]||'en-IN';
   try{recognition.start()}catch{setVoiceState(workspace,'Voice input unavailable','Microphone is already active or was blocked. Type your request instead.');toast('Microphone is already active or was blocked.')}
 }
 function permissionErrorText(error){if(error?.name==='NotAllowedError'||error?.name==='PermissionDeniedError')return'Microphone permission was denied. Check browser settings or type instead.';if(error?.name==='NotFoundError'||error?.name==='DevicesNotFoundError')return'No microphone was found. Type your request instead.';return`Could not use the microphone (${error?.name||'error'}). Type your request instead.`}
 async function startRecording(workspace='general'){
-  activeRecordingWorkspace=workspace;
-  if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder){const hint='Audio recording is not supported in this browser. Type your request instead.';setVoiceState(workspace,'Recording unavailable',hint);toast(hint);return}
+  const recordingWorkspace=workspace,recordingKey=currentHistoryKey(workspace),recordingGeneration=state.historyGenerations[recordingKey]||0;
+  activeRecordingWorkspace=recordingWorkspace;
+  if(!navigator.mediaDevices?.getUserMedia||!window.MediaRecorder){const hint='Audio recording is not supported in this browser. Type your request instead.';setVoiceState(recordingWorkspace,'Recording unavailable',hint);toast(hint);return}
   try{
     state.stream=await navigator.mediaDevices.getUserMedia({audio:true});state.chunks=[];state.recorder=new MediaRecorder(state.stream);
     state.recorder.ondataavailable=e=>{if(e.data.size)state.chunks.push(e.data)};
     state.recorder.onstop=async()=>{
       state.stream?.getTracks().forEach(t=>t.stop());state.stream=null;
-      const cfg=cfgFor(activeRecordingWorkspace),blob=new Blob(state.chunks,{type:state.recorder.mimeType||'audio/webm'});
-      if(blob.size>8*1024*1024){setVoiceState(activeRecordingWorkspace,'Recording too large','Recording exceeded 8 MB. Try a shorter recording or type instead.');toast('Recording is too large. Try a shorter one.');return}
-      setVoiceState(activeRecordingWorkspace,'Transcribing audio…','Sending the recording to the server AI service.');
+      const transcriptionStale=()=>recordingGeneration!==(state.historyGenerations[recordingKey]||0);
+      if(transcriptionStale()){setVoiceState(recordingWorkspace,'Transcript discarded','The conversation changed while recording. Please try again.');toast('The transcript was discarded because the conversation changed.');return}
+      const cfg=cfgFor(recordingWorkspace),blob=new Blob(state.chunks,{type:state.recorder.mimeType||'audio/webm'});
+      if(blob.size>8*1024*1024){setVoiceState(recordingWorkspace,'Recording too large','Recording exceeded 8 MB. Try a shorter recording or type instead.');toast('Recording is too large. Try a shorter one.');return}
+      setVoiceState(recordingWorkspace,'Transcribing audio…','Sending the recording to the server AI service.');
       try{
         const data=await toDataURL(blob),r=await fetch('/api/transcribe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({audio:data,mimeType:blob.type,language:STT_LANGS[$('#language').value]||'en'})}),d=await r.json();
         if(!r.ok)throw Error(d.error||'Transcription failed');
+        if(transcriptionStale()){setVoiceState(recordingWorkspace,'Transcript discarded','The conversation changed while transcribing. Please try again.');toast('The transcript was discarded because the conversation changed.');return}
         const input=$(cfg.input);if(input)input.value=d.text||'';
-        if(d.text?.trim())await sendWorkspaceMessage(activeRecordingWorkspace);else setVoiceState(activeRecordingWorkspace,'No words detected','No words were transcribed. Type your request instead.');
-      }catch(e){setVoiceState(activeRecordingWorkspace,'Transcription unavailable',e.message);toast(e.message)}
+        if(d.text?.trim())await sendWorkspaceMessage(recordingWorkspace);else setVoiceState(recordingWorkspace,'No words detected','No words were transcribed. Type your request instead.');
+      }catch(e){setVoiceState(recordingWorkspace,'Transcription unavailable',e.message);toast(e.message)}
     };
-    state.recorder.start();setVoiceState(workspace,'Recording…','Click Stop to finish. Typed input is always available.');
-  }catch(error){const hint=permissionErrorText(error);setVoiceState(workspace,'Microphone unavailable',hint);toast(hint)}
+    state.recorder.start();setVoiceState(recordingWorkspace,'Recording…','Click Stop to finish. Typed input is always available.');
+  }catch(error){const hint=permissionErrorText(error);setVoiceState(recordingWorkspace,'Microphone unavailable',hint);toast(hint)}
 }
 function stopVoice(workspace='general'){
   if(recognitionActive)recognition?.stop();

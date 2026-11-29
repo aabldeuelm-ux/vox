@@ -190,9 +190,10 @@ async function groqChatCompletion({ model, messages, responseFormat = true, temp
     throw error;
   }
   let payload;
-  try { payload = await response.json(); } catch {
+  try { payload = await response.json(); } catch (parseError) {
     const error = new Error("AI provider response error");
-    error.groq = aiFailure("network", "NETWORK_ERROR");
+    const jsonSyntaxError = parseError instanceof SyntaxError || parseError?.name === "SyntaxError";
+    error.groq = jsonSyntaxError ? aiFailure("response_format", "INVALID_JSON") : aiFailure("network", "NETWORK_ERROR");
     throw error;
   }
   const content = payload.choices?.[0]?.message?.content;
