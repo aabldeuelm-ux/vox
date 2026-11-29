@@ -98,10 +98,17 @@ if(SpeechRec){
 }
 function startSpeech(workspace='general',dictationInput=null){
   const historyKey=currentHistoryKey(workspace);
-  activeVoiceWorkspace=workspace;activeDictationInput=dictationInput;activeVoiceSession={workspace,historyKey,generation:state.historyGenerations[historyKey]||0,dictationInput};
   if(!recognition){setVoiceState(workspace,'Voice input unavailable','Browser speech recognition is not supported here. Use Record audio or type instead.');toast('Browser speech recognition is not supported here. Use Record audio or type instead.');return}
   recognition.lang=SPEECH_LANGS[$('#language').value]||'en-IN';
-  try{recognition.start()}catch{setVoiceState(workspace,'Voice input unavailable','Microphone is already active or was blocked. Type your request instead.');toast('Microphone is already active or was blocked.')}
+  const previousWorkspace=activeVoiceWorkspace,previousDictationInput=activeDictationInput;
+  activeVoiceWorkspace=workspace;activeDictationInput=dictationInput;
+  try{
+    recognition.start();
+    activeVoiceSession={workspace,historyKey,generation:state.historyGenerations[historyKey]||0,dictationInput};
+  }catch{
+    activeVoiceWorkspace=previousWorkspace;activeDictationInput=previousDictationInput;
+    setVoiceState(workspace,'Voice input unavailable','Microphone is already active or was blocked. Type your request instead.');toast('Microphone is already active or was blocked.')
+  }
 }
 function permissionErrorText(error){if(error?.name==='NotAllowedError'||error?.name==='PermissionDeniedError')return'Microphone permission was denied. Check browser settings or type instead.';if(error?.name==='NotFoundError'||error?.name==='DevicesNotFoundError')return'No microphone was found. Type your request instead.';return`Could not use the microphone (${error?.name||'error'}). Type your request instead.`}
 async function startRecording(workspace='general'){
@@ -140,7 +147,7 @@ Object.entries(CHAT_CONFIG).forEach(([configKey,cfg])=>{
   const form=cfg.form&&$(cfg.form);
   if(form)form.addEventListener('submit',e=>{e.preventDefault();submit()});
   else if($(cfg.send))$(cfg.send).onclick=submit;
-  $(cfg.input).addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();submit()}});
+  $(cfg.input).addEventListener('keydown',e=>{if(e.isComposing)return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();submit()}});
   $(cfg.clear).onclick=()=>clearWorkspaceHistory(configKey);
   if(cfg.clearInput&&$(cfg.clearInput))$(cfg.clearInput).onclick=()=>{const input=$(cfg.input);if(input){input.value='';input.focus()}setFormStatus(configKey,'Input cleared.','success')};
   $(cfg.start).onclick=()=>startSpeech(configKey);
