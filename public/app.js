@@ -38,8 +38,9 @@ function setChatBusyUi(historyKey,busy){Object.entries(CHAT_CONFIG).forEach(([ke
 function renderLogsForHistory(historyKey){Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{if(currentHistoryKey(key)===historyKey)renderHistory(key)})}
 function setVoiceStateForHistory(historyKey,status,hint){Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{if(currentHistoryKey(key)===historyKey)setVoiceState(key,status,hint)})}
 function setLastRepliesForHistory(historyKey,value){Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{if(currentHistoryKey(key)===historyKey)state.lastReplies[key]=value})}
-function invalidateHistory(historyKey){state.chatControllers[historyKey]?.abort();delete state.chatControllers[historyKey];state.chatBusy[historyKey]=false;state.historyGenerations[historyKey]=(state.historyGenerations[historyKey]||0)+1;setChatBusyUi(historyKey,false);setLastRepliesForHistory(historyKey,'')}
+function invalidateHistory(historyKey){state.chatControllers[historyKey]?.abort();delete state.chatControllers[historyKey];state.chatBusy[historyKey]=false;state.historyGenerations[historyKey]=(state.historyGenerations[historyKey]||0)+1;setChatBusyUi(historyKey,false);setLastRepliesForHistory(historyKey,'');setFormStatusForHistory(historyKey,'','idle')}
 function setFormStatus(configKey,message,stateName='idle'){const cfg=cfgFor(configKey),el=cfg.formStatus&&$(cfg.formStatus);if(!el)return;el.textContent=message;el.dataset.state=stateName}
+function setFormStatusForHistory(historyKey,message,stateName='idle'){Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{if(currentHistoryKey(key)===historyKey)setFormStatus(key,message,stateName)})}
 function friendlyAiError(error){switch(error?.category){case'authentication':return'The server AI key needs attention.';case'rate_limit':return'The AI usage limit was reached. Try again shortly.';case'model':return'The AI model is unavailable. VOX will use a supported model when possible.';case'network':return'VOX could not reach the AI service. Check the server connection.';case'request_format':return'The AI provider rejected the request format.';case'response_format':return'The AI reply could not be read. Try again.';default:return error?.message||'The AI service is unavailable.'}}
 function setVoiceState(workspace,status,hint){const cfg=cfgFor(workspace),statusEl=$(cfg.status),hintEl=$(cfg.hint);if(statusEl)statusEl.textContent=status;if(hintEl&&hint)hintEl.textContent=hint}
 function addChatBubble(selector,role,text){const log=$(selector);if(!log)return;const b=document.createElement('div');b.className=`bubble ${role}`;const strong=document.createElement('b');strong.textContent=role==='assistant'?'VOX':'YOU';const p=document.createElement('p');p.textContent=text;b.append(strong,p);log.append(b);log.scrollTop=log.scrollHeight}
@@ -69,13 +70,13 @@ async function sendWorkspaceMessage(configKey='general'){
     renderLogsForHistory(historyKey);
     state.chatLast=answer;setLastRepliesForHistory(historyKey,answer);if($('#autoSpeak')?.checked&&!controller.signal.aborted)speak(answer);
     setVoiceStateForHistory(historyKey,'VOX is ready',`Answered by the ${d.workspace||cfg.workspace} workspace. You can type or speak again.`);
-    setFormStatus(configKey,'Reply ready. Ask another question when you are ready.','success');
+    setFormStatusForHistory(historyKey,'Reply ready. Ask another question when you are ready.','success');
   }catch(error){
     if(controller.signal.aborted||generation!==(state.historyGenerations[historyKey]||0))return;
     const detail=friendlyAiError(error);
     Object.entries(CHAT_CONFIG).forEach(([key,chatCfg])=>{if(currentHistoryKey(key)===historyKey)addChatBubble(chatCfg.log,'assistant',`VOX could not answer that just now. ${detail}`)});
     setVoiceStateForHistory(historyKey,'AI unavailable',detail);
-    setFormStatus(configKey,detail,'error');
+    setFormStatusForHistory(historyKey,detail,'error');
     toast(detail);
   }finally{
     if(state.chatControllers[historyKey]===controller){
