@@ -1,6 +1,6 @@
 const $=s=>document.querySelector(s), $$=s=>[...document.querySelectorAll(s)];
 const DOC_IMAGE_TYPES=new Set(['image/jpeg','image/png','image/webp']), MAX_DOC_IMAGE_BYTES=8*1024*1024, MAX_PDF_BYTES=8*1024*1024, MAX_PDF_PAGES=5;
-const WORKSPACE_IDS=['general','farm','access','fix'];
+const CHAT_PAGE_IDS=['general','voice','farm','access','fix'];
 const SPEECH_LANGS={'English':'en-IN','Hindi':'hi-IN','Kannada':'kn-IN','Tamil':'ta-IN','Telugu':'te-IN','Malayalam':'ml-IN','Marathi':'mr-IN','Bengali':'bn-IN'};
 const STT_LANGS={'English':'en','Hindi':'hi','Kannada':'kn','Tamil':'ta','Telugu':'te','Malayalam':'ml','Marathi':'mr','Bengali':'bn'};
 function safeRead(key,fallback){try{const raw=localStorage.getItem(key);return raw?JSON.parse(raw):fallback}catch{return fallback}}
@@ -9,7 +9,7 @@ function cleanRecords(value,fields){return Array.isArray(value)?value.filter(x=>
 const savedReminders=cleanRecords(safeRead('vox.reminders',[]),['id','title','when']);
 const savedContacts=cleanRecords(safeRead('vox.contacts',[]),['id','name','phone']);
 const savedHistories=safeRead('vox.history',{});
-const state={page:'home',docImage:null,docPdf:null,docContext:null,visionImage:null,healthImage:null,stream:null,recorder:null,chunks:[],histories:savedHistories&&typeof savedHistories==='object'&&!Array.isArray(savedHistories)?savedHistories:{},speechRate:.95,reminders:savedReminders,contacts:savedContacts,prefs:safeRead('vox.prefs',{}),chatLast:'',lastReplies:{},cloud:{configured:false,authConfigured:false,authProjectConfigured:false,authenticated:false,user:null,ready:false,authCookiePresent:false,sessionDataCookiePresent:false}};
+const state={page:'home',docImage:null,docPdf:null,docContext:null,visionImage:null,healthImage:null,stream:null,recorder:null,chunks:[],histories:savedHistories&&typeof savedHistories==='object'&&!Array.isArray(savedHistories)?savedHistories:{},speechRate:.95,reminders:savedReminders,contacts:savedContacts,prefs:safeRead('vox.prefs',{}),chatLast:'',chatBusy:{},lastReplies:{},cloud:{configured:false,authConfigured:false,authProjectConfigured:false,authenticated:false,user:null,ready:false,authCookiePresent:false,sessionDataCookiePresent:false}};
 let cloudSyncTimer=null,cloudBusy=false;
 function cloudActive(){return !!(state.cloud.authenticated&&state.cloud.configured)}
 function toIsoWhen(value){const d=new Date(value);return Number.isNaN(d.getTime())?String(value||''):d.toISOString()}
@@ -19,40 +19,64 @@ function scheduleCloudSync(){if(!cloudActive()||!state.cloud.ready)return;clearT
 function snapshotForCloud(){return {profile:{profile:state.prefs.profile||'standard',displayName:''},settings:{...state.prefs,theme:document.body.classList.contains('light')?'light':'dark'},reminders:state.reminders.map(r=>({id:r.id,title:r.title,when:toIsoWhen(r.when),notified:!!r.notified})),contacts:state.contacts.map(c=>({id:c.id,name:c.name,phone:c.phone})),histories:state.histories}}
 const titles={home:['YOUR PERSONAL ACCESS SPACE','More independence, one conversation at a time.'],general:['GENERAL ASSISTANT','Ask anything, at your pace.'],farm:['FARM ASSISTANT','Practical farm questions, in plain language.'],access:['ACCESS WORKSPACE','Find the right VOX tool.'],fix:['FIX ASSISTANT','Troubleshoot safely, step by step.'],voice:['VOICE SPACE','A conversation, at your pace.'],documents:['DOCUMENT INTELLIGENCE','Make the fine print make sense.'],vision:['VISION STUDIO','Let me describe what you see.'],health:['HEALTH SPACE','Read health information more clearly.'],digital:['DIGITAL COMPANION','Everyday tasks, made easier.'],reminders:['PERSONAL REMINDERS','Keep important things in mind.'],contacts:['TRUSTED CONTACTS','People you choose, on your terms.'],settings:['ACCESSIBILITY & PREFERENCES','Make VOX work your way.']};
 function toast(t){const el=$('#toast');el.textContent=t;el.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.classList.remove('show'),3200)}
-function go(page){if(!titles[page])return;state.page=page;$$('.page').forEach(x=>x.classList.toggle('active',x.id===`page-${page}`));$$('[data-page]').forEach(x=>x.classList.toggle('active',x.dataset.page===page));$('#eyebrow').textContent=titles[page][0];$('#pageHeading').textContent=titles[page][1];history.replaceState(null,'',`#${page}`);if(page==='reminders')renderReminders();if(page==='contacts')renderContacts();if(WORKSPACE_IDS.includes(page))renderHistory(page);if(page==='settings')refreshStatus();window.scrollTo({top:0,behavior:'smooth'});if(state.prefs.profile==='blind'&&page!=='voice')speak(`${titles[page][1]}`)}
-$$('[data-page]').forEach(b=>b.addEventListener('click',()=>go(b.dataset.page)));$$('[data-goto]').forEach(b=>b.addEventListener('click',()=>go(b.dataset.goto)));$$('[data-prompt]').forEach(b=>b.addEventListener('click',()=>{const ws=b.dataset.promptWorkspace||'general',page=ws==='general'?'voice':ws;go(page);const input=ws==='general'?$('#chatInput'):$(`#${ws}Input`);if(input)input.value=b.dataset.prompt;sendWorkspaceMessage(ws)}));$$('[data-fill]').forEach(b=>b.addEventListener('click',()=>{const input=$(`#${b.dataset.fill}Input`);if(input){input.value=b.dataset.value;input.focus()}}));
+function go(page){if(!titles[page])return;state.page=page;$$('.page').forEach(x=>x.classList.toggle('active',x.id===`page-${page}`));$$('[data-page]').forEach(x=>x.classList.toggle('active',x.dataset.page===page));$('#eyebrow').textContent=titles[page][0];$('#pageHeading').textContent=titles[page][1];history.replaceState(null,'',`#${page}`);if(page==='reminders')renderReminders();if(page==='contacts')renderContacts();if(CHAT_PAGE_IDS.includes(page))renderHistory(page);if(page==='settings')refreshStatus();window.scrollTo({top:0,behavior:'smooth'});if(state.prefs.profile==='blind'&&page!=='voice')speak(`${titles[page][1]}`)}
+$$('[data-page]').forEach(b=>b.addEventListener('click',()=>go(b.dataset.page)));$$('[data-goto]').forEach(b=>b.addEventListener('click',()=>go(b.dataset.goto)));$$('[data-prompt]').forEach(b=>b.addEventListener('click',()=>{const page=b.dataset.promptWorkspace||'general',cfg=cfgFor(page);go(page);const input=$(cfg.input);if(input){input.value=b.dataset.prompt;input.focus()}sendWorkspaceMessage(page)}));$$('[data-fill]').forEach(b=>b.addEventListener('click',()=>{const input=$(`#${b.dataset.fill}Input`);if(input){input.value=b.dataset.value;input.focus()}}));
 $('#settingsShortcut').onclick=()=>go('settings');$('#themeBtn').onclick=()=>{document.body.classList.toggle('light');localStorage.setItem('vox.theme',document.body.classList.contains('light')?'light':'dark');scheduleCloudSync()};if(localStorage.getItem('vox.theme')==='light')document.body.classList.add('light');
 function speak(text){if(!('speechSynthesis'in window)||!window.SpeechSynthesisUtterance){toast('Read-aloud is not available in this browser. You can still read the text on screen.');return}try{speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(String(text||'').slice(0,5000));u.rate=Number($('#speechRate')?.value||state.prefs.rate||.95);u.lang=SPEECH_LANGS[$('#language').value]||'en-IN';speechSynthesis.speak(u)}catch{toast('Read-aloud could not start. The text is still available on screen.')}}
 $('#introBtn').onclick=()=>speak('VOX is your voice-first accessibility companion. You can ask questions, read documents, describe images, draft messages and create reminders. Choose a tool or start a conversation.');
 const CHAT_CONFIG={
-  general:{workspace:'general',log:'#chatLog',input:'#chatInput',send:'#sendChat',clear:'#clearChat',status:'#voiceStatus',hint:'#voiceHint',start:'#voiceStart',record:'#recordStart',stop:'#voiceStop',listen:'#voiceListen',greeting:'Hello. I’m here to help. What would you like to do?'},
-  farm:{workspace:'farm',log:'#farmLog',input:'#farmInput',send:'#farmSend',clear:'#farmClear',status:'#farmStatus',hint:'#farmHint',start:'#farmStart',record:'#farmRecord',stop:'#farmStop',listen:'#farmListen',greeting:'Tell me about your crop, soil, weather or livestock question. I will keep advice general and ask you to verify locally.'},
-  access:{workspace:'access',log:'#accessLog',input:'#accessInput',send:'#accessSend',clear:'#accessClear',status:'#accessStatus',hint:'#accessHint',start:'#accessStart',record:'#accessRecord',stop:'#accessStop',listen:'#accessListen',greeting:'Which VOX tool do you need? I can guide you to Documents, Vision, Health or Digital Companion.'},
-  fix:{workspace:'fix',log:'#fixLog',input:'#fixInput',send:'#fixSend',clear:'#fixClear',status:'#fixStatus',hint:'#fixHint',start:'#fixStart',record:'#fixRecord',stop:'#fixStop',listen:'#fixListen',greeting:'Describe the device and what is wrong. I will suggest safe checks only.'}
+  general:{workspace:'general',historyKey:'general',log:'#generalLog',input:'#generalInput',form:'#generalForm',send:'#generalSend',clear:'#generalClear',clearInput:'#generalClearInput',status:'#generalStatus',formStatus:'#generalFormStatus',hint:'#generalHint',start:'#generalStart',record:'#generalRecord',stop:'#generalStop',listen:'#generalListen',greeting:'Hello. Ask a question below and I will keep the conversation here.'},
+  voice:{workspace:'general',historyKey:'general',log:'#chatLog',input:'#chatInput',send:'#sendChat',clear:'#clearChat',status:'#voiceStatus',hint:'#voiceHint',start:'#voiceStart',record:'#recordStart',stop:'#voiceStop',listen:'#voiceListen',greeting:'Hello. I’m here to help. What would you like to do?'},
+  farm:{workspace:'farm',historyKey:'farm',log:'#farmLog',input:'#farmInput',send:'#farmSend',clear:'#farmClear',status:'#farmStatus',hint:'#farmHint',start:'#farmStart',record:'#farmRecord',stop:'#farmStop',listen:'#farmListen',greeting:'Tell me about your crop, soil, weather or livestock question. I will keep advice general and ask you to verify locally.'},
+  access:{workspace:'access',historyKey:'access',log:'#accessLog',input:'#accessInput',send:'#accessSend',clear:'#accessClear',status:'#accessStatus',hint:'#accessHint',start:'#accessStart',record:'#accessRecord',stop:'#accessStop',listen:'#accessListen',greeting:'Which VOX tool do you need? I can guide you to Documents, Vision, Health or Digital Companion.'},
+  fix:{workspace:'fix',historyKey:'fix',log:'#fixLog',input:'#fixInput',send:'#fixSend',clear:'#fixClear',status:'#fixStatus',hint:'#fixHint',start:'#fixStart',record:'#fixRecord',stop:'#fixStop',listen:'#fixListen',greeting:'Describe the device and what is wrong. I will suggest safe checks only.'}
 };
 function cfgFor(workspace){return CHAT_CONFIG[workspace]||CHAT_CONFIG.general}
+function currentHistoryKey(configKey){const cfg=cfgFor(configKey);return cfg.historyKey||configKey}
+function setFormStatus(configKey,message,stateName='idle'){const cfg=cfgFor(configKey),el=cfg.formStatus&&$(cfg.formStatus);if(!el)return;el.textContent=message;el.dataset.state=stateName}
+function friendlyAiError(error){switch(error?.category){case'authentication':return'The server AI key needs attention.';case'rate_limit':return'The AI usage limit was reached. Try again shortly.';case'model':return'The AI model is unavailable. VOX will use a supported model when possible.';case'network':return'VOX could not reach the AI service. Check the server connection.';case'request_format':return'The AI provider rejected the request format.';case'response_format':return'The AI reply could not be read. Try again.';default:return error?.message||'The AI service is unavailable.'}}
 function setVoiceState(workspace,status,hint){const cfg=cfgFor(workspace),statusEl=$(cfg.status),hintEl=$(cfg.hint);if(statusEl)statusEl.textContent=status;if(hintEl&&hint)hintEl.textContent=hint}
 function addChatBubble(selector,role,text){const log=$(selector);if(!log)return;const b=document.createElement('div');b.className=`bubble ${role}`;const strong=document.createElement('b');strong.textContent=role==='assistant'?'VOX':'YOU';const p=document.createElement('p');p.textContent=text;b.append(strong,p);log.append(b);log.scrollTop=log.scrollHeight}
-function historyFor(workspace){if(!state.histories[workspace]||!Array.isArray(state.histories[workspace]))state.histories[workspace]=[];return state.histories[workspace]}
+function historyFor(configKey){const key=currentHistoryKey(configKey);if(!state.histories[key]||!Array.isArray(state.histories[key]))state.histories[key]=[];return state.histories[key]}
 function saveHistories(){safeWrite('vox.history',state.histories);scheduleCloudSync()}
 function renderHistory(workspace){const cfg=cfgFor(workspace),log=$(cfg.log);if(!log)return;log.textContent='';const history=historyFor(workspace);if(!history.length){addChatBubble(cfg.log,'assistant',cfg.greeting);return}history.slice(-60).forEach(m=>addChatBubble(cfg.log,m.role,m.content))}
-async function sendWorkspaceMessage(workspace='general'){
-  const cfg=cfgFor(workspace),input=$(cfg.input),message=input.value.trim();if(!message)return;
-  input.value='';addChatBubble(cfg.log,'user',message);
-  const history=historyFor(workspace);history.push({role:'user',content:message});if(history.length>60)history.splice(0,history.length-60);saveHistories();
-  setVoiceState(workspace,'VOX is thinking…','Waiting for the server AI service. Typing remains available.');
+async function sendWorkspaceMessage(configKey='general'){
+  const cfg=cfgFor(configKey),input=$(cfg.input),message=input?input.value.trim():'';
+  if(state.chatBusy[configKey]){setFormStatus(configKey,'A reply is already in progress.','loading');return}
+  if(!message){setFormStatus(configKey,'Type a question first.','error');input?.focus();return}
+  if(input)input.value='';
+  const sendButton=$(cfg.send),log=$(cfg.log);
+  state.chatBusy[configKey]=true;
+  if(sendButton){sendButton.disabled=true;sendButton.setAttribute('aria-busy','true')}
+  if(log)log.setAttribute('aria-busy','true');
+  setFormStatus(configKey,'VOX is thinking…','loading');
+  setVoiceState(configKey,'VOX is thinking…','Waiting for the server AI service. Typing remains available.');
+  const history=historyFor(configKey);
+  addChatBubble(cfg.log,'user',message);
+  history.push({role:'user',content:message});if(history.length>60)history.splice(0,history.length-60);saveHistories();
   try{
     const r=await fetch('/api/assistant',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({message,language:$('#language').value,history:history.slice(-9,-1),workspace:cfg.workspace})});
-    const d=await r.json();if(!r.ok)throw Error(d.error||'Request failed');
-    addChatBubble(cfg.log,'assistant',d.answer);history.push({role:'assistant',content:d.answer});if(history.length>60)history.splice(0,history.length-60);saveHistories();
-    state.chatLast=d.answer;state.lastReplies[workspace]=d.answer;if($('#autoSpeak')?.checked)speak(d.answer);
-    setVoiceState(workspace,'VOX is ready',`Answered by the ${d.workspace} workspace. You can type or speak again.`);
-  }catch(e){
-    addChatBubble(cfg.log,'assistant',`${e.message}. Typed tools and local storage still work. Add GROQ_API_KEY to the server environment to enable AI.`);
-    setVoiceState(workspace,'AI unavailable',e.message);toast(e.message);
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok){const error=new Error(d.error||'Request failed');error.code=d.code;error.category=d.category;throw error}
+    const answer=String(d.answer||'').trim();if(!answer){const error=new Error('The AI service returned an empty reply.');error.category='response_format';throw error}
+    addChatBubble(cfg.log,'assistant',answer);
+    history.push({role:'assistant',content:answer});if(history.length>60)history.splice(0,history.length-60);saveHistories();
+    state.chatLast=answer;state.lastReplies[configKey]=answer;if($('#autoSpeak')?.checked)speak(answer);
+    setVoiceState(configKey,'VOX is ready',`Answered by the ${d.workspace||cfg.workspace} workspace. You can type or speak again.`);
+    setFormStatus(configKey,'Reply ready. Ask another question when you are ready.','success');
+  }catch(error){
+    const detail=friendlyAiError(error);
+    addChatBubble(cfg.log,'assistant',`VOX could not answer that just now. ${detail}`);
+    setVoiceState(configKey,'AI unavailable',detail);
+    setFormStatus(configKey,detail,'error');
+    toast(detail);
+  }finally{
+    state.chatBusy[configKey]=false;
+    if(sendButton){sendButton.disabled=false;sendButton.removeAttribute('aria-busy')}
+    if(log)log.removeAttribute('aria-busy');
   }
 }
-function clearWorkspaceHistory(workspace){const cfg=cfgFor(workspace);state.histories[workspace]=[];saveHistories();renderHistory(workspace);setVoiceState(workspace,'VOX is ready',`${workspace} history cleared from this device${cloudActive()?' and your Neon account':''}.`);toast(`${workspace} history cleared.`)}
+function clearWorkspaceHistory(configKey){const cfg=cfgFor(configKey),key=currentHistoryKey(configKey);state.histories[key]=[];saveHistories();renderHistory(configKey);setVoiceState(configKey,'VOX is ready',`${key} history cleared from this device${cloudActive()?' and your Neon account':''}.`);setFormStatus(configKey,`${key} conversation cleared.`,'success');toast(`${key} history cleared.`)}
 const SpeechRec=window.SpeechRecognition||window.webkitSpeechRecognition;
 let recognition=null,recognitionActive=false,activeVoiceWorkspace='general',activeRecordingWorkspace='general',activeDictationInput=null;
 if(SpeechRec){
@@ -96,15 +120,19 @@ function stopVoice(workspace='general'){
   if('speechSynthesis'in window)speechSynthesis.cancel();
   setVoiceState(workspace,'Stopped','Voice input and read-aloud stopped. You can type instead.');
 }
-Object.entries(CHAT_CONFIG).forEach(([workspace,cfg])=>{
-  $(cfg.send).onclick=()=>sendWorkspaceMessage(workspace);
-  $(cfg.input).addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();sendWorkspaceMessage(workspace)}});
-  $(cfg.clear).onclick=()=>clearWorkspaceHistory(workspace);
-  $(cfg.start).onclick=()=>startSpeech(workspace);
-  $(cfg.record).onclick=()=>startRecording(workspace);
-  $(cfg.stop).onclick=()=>stopVoice(workspace);
-  if(cfg.listen)$(cfg.listen).onclick=()=>state.lastReplies[workspace]?speak(state.lastReplies[workspace]):toast('Ask VOX something first.');
-  renderHistory(workspace);
+Object.entries(CHAT_CONFIG).forEach(([configKey,cfg])=>{
+  const submit=()=>sendWorkspaceMessage(configKey);
+  const form=cfg.form&&$(cfg.form);
+  if(form)form.addEventListener('submit',e=>{e.preventDefault();submit()});
+  else if($(cfg.send))$(cfg.send).onclick=submit;
+  $(cfg.input).addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();submit()}});
+  $(cfg.clear).onclick=()=>clearWorkspaceHistory(configKey);
+  if(cfg.clearInput&&$(cfg.clearInput))$(cfg.clearInput).onclick=()=>{const input=$(cfg.input);if(input){input.value='';input.focus()}setFormStatus(configKey,'Input cleared.','success')};
+  $(cfg.start).onclick=()=>startSpeech(configKey);
+  $(cfg.record).onclick=()=>startRecording(configKey);
+  $(cfg.stop).onclick=()=>stopVoice(configKey);
+  if(cfg.listen)$(cfg.listen).onclick=()=>state.lastReplies[configKey]?speak(state.lastReplies[configKey]):toast('Ask VOX something first.');
+  renderHistory(configKey);
 });
 $('#messageDictate').onclick=()=>{go('digital');startSpeech('general','#messageText')};
 function toDataURL(file){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(file)})}
@@ -209,7 +237,7 @@ $('#language').addEventListener('change',()=>{state.prefs.language=$('#language'
 $('#clearAllLocal').onclick=async()=>{const cloud=cloudActive();if(!confirm(cloud?'Delete all VOX data from this device and your Neon account? This cannot be undone.':'Delete all VOX data saved in this browser?'))return;let cloudDeleted=false;if(cloud){try{const r=await fetch('/api/state',{method:'DELETE'});cloudDeleted=r.ok;if(!r.ok){const d=await r.json().catch(()=>({}));toast(d.error||'Neon data could not be deleted.')}}catch{toast('Neon data could not be deleted.')}}clearTimeout(cloudSyncTimer);['vox.reminders','vox.contacts','vox.history','vox.prefs','vox.theme'].forEach(k=>localStorage.removeItem(k));state.reminders=[];state.contacts=[];state.histories={};state.prefs={};state.chatLast='';state.lastReplies={};state.cloud.ready=false;document.body.classList.remove('light');applyPrefs();renderReminders();renderContacts();Object.keys(CHAT_CONFIG).forEach(renderHistory);updateCloudUi();toast(cloud&&cloudDeleted?'All VOX data was deleted from your Neon account and this device.':'All VOX data was deleted from this device.')};
 
 function updateCloudUi(){const active=cloudActive(),stale=!!(!active&&(state.cloud.authCookiePresent||state.cloud.sessionDataCookiePresent)),chip=$('#storageChip'),el=$('#cloudState'),signIn=$('#authSignIn'),signUp=$('#authSignUp'),signOut=$('#authSignOut'),upload=$('#cloudUpload'),reload=$('#cloudReload');if(chip){chip.textContent=active?'Storage: Neon account':'Storage: local only';chip.classList.toggle('offline',!active)}if(el){if(active)el.textContent=`Neon cloud storage is active for ${state.cloud.user?.email||state.cloud.user?.name||'your account'}. Changes sync automatically.`;else if(stale)el.textContent='A stale Neon sign-in cookie is present in this browser. Local storage is active; choose “Clear stale sign-in” to remove it.';else if(state.cloud.authConfigured&&state.cloud.authProjectConfigured===false)el.textContent='Neon Auth has no project configuration for this database branch. Re-enable Managed Better Auth in the Neon Console, then copy the current Auth URL and restart VOX. Local storage is active.';else if(state.cloud.configured&&!state.cloud.authConfigured)el.textContent='DATABASE_URL is configured, but Neon sign-in is not. Local mode is active; add NEON_AUTH_BASE_URL and NEON_AUTH_COOKIE_SECRET to enable sync.';else if(!state.cloud.configured)el.textContent='Local storage is active. Add DATABASE_URL and Neon Auth settings on the server to enable per-account sync.';else el.textContent='Neon is configured but not signed in. Local mode is active.'}if(signIn)signIn.classList.toggle('hidden',active);if(signUp)signUp.classList.toggle('hidden',active);if(signOut){signOut.classList.toggle('hidden',!(active||stale));signOut.textContent=stale?'Clear stale sign-in':'Sign out'}if(upload)upload.classList.toggle('hidden',!active);if(reload)reload.classList.toggle('hidden',!active)}
-function applyCloudState(cloudState){const src=cloudState&&typeof cloudState==='object'?cloudState:{};const prefs=src.settings&&typeof src.settings==='object'?{...src.settings}:{};const theme=prefs.theme==='light'?'light':'dark';delete prefs.theme;state.prefs=prefs;if(src.profile?.profile&&!state.prefs.profile)state.prefs.profile=src.profile.profile;localStorage.setItem('vox.theme',theme);document.body.classList.toggle('light',theme==='light');state.reminders=cleanRecords((Array.isArray(src.reminders)?src.reminders:[]).map(r=>({...r,when:toLocalInput(r.when)})),['id','title','when']).slice(0,200);state.contacts=cleanRecords(Array.isArray(src.contacts)?src.contacts:[],['id','name','phone']).slice(0,200);const histories={};Object.keys(CHAT_CONFIG).forEach(ws=>{histories[ws]=cleanRecords(Array.isArray(src.histories?.[ws])?src.histories[ws]:[],['role','content']).slice(-60).map(m=>({role:m.role,content:m.content}))});state.histories=histories;persistLocal();applyPrefs();renderReminders();renderContacts();Object.keys(CHAT_CONFIG).forEach(renderHistory);updateCloudUi()}
+function applyCloudState(cloudState){const src=cloudState&&typeof cloudState==='object'?cloudState:{};const prefs=src.settings&&typeof src.settings==='object'?{...src.settings}:{};const theme=prefs.theme==='light'?'light':'dark';delete prefs.theme;state.prefs=prefs;if(src.profile?.profile&&!state.prefs.profile)state.prefs.profile=src.profile.profile;localStorage.setItem('vox.theme',theme);document.body.classList.toggle('light',theme==='light');state.reminders=cleanRecords((Array.isArray(src.reminders)?src.reminders:[]).map(r=>({...r,when:toLocalInput(r.when)})),['id','title','when']).slice(0,200);state.contacts=cleanRecords(Array.isArray(src.contacts)?src.contacts:[],['id','name','phone']).slice(0,200);const histories={},seen=new Set();Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{const ws=cfg.historyKey||key;if(seen.has(ws))return;seen.add(ws);histories[ws]=cleanRecords(Array.isArray(src.histories?.[ws])?src.histories[ws]:[],['role','content']).slice(-60).map(m=>({role:m.role,content:m.content}))});state.histories=histories;persistLocal();applyPrefs();renderReminders();renderContacts();Object.keys(CHAT_CONFIG).forEach(renderHistory);updateCloudUi()}
 async function pullCloudState(notify=true){const r=await fetch('/api/state',{cache:'no-store'});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Neon data could not be loaded.');state.cloud.ready=true;applyCloudState(d.state);if(notify)toast('Neon cloud data loaded on this device.')}
 async function pushCloudState(notify=true){if(!cloudActive()||!state.cloud.ready)return;if(cloudBusy){scheduleCloudSync();return}cloudBusy=true;try{const r=await fetch('/api/state',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(snapshotForCloud())});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Neon data could not be saved.');if(notify)toast('VOX data saved to your Neon account.')}catch(e){toast(e.message)}finally{cloudBusy=false}}
 async function refreshCloud(options={}){try{const r=await fetch('/api/session',{cache:'no-store'}),d=await r.json();const sameUser=state.cloud.ready&&state.cloud.authenticated&&state.cloud.user?.id===d.user?.id;state.cloud={configured:!!d.databaseConfigured,authConfigured:!!d.authConfigured,authProjectConfigured:!!d.authProjectConfigured,authenticated:!!d.authenticated&&!!d.databaseConfigured,user:d.authenticated?d.user:null,ready:sameUser,authCookiePresent:!!d.authCookiePresent,sessionDataCookiePresent:!!d.sessionDataCookiePresent};if(cloudActive()&&(options.pull||!sameUser))await pullCloudState(options.silent!==true);updateCloudUi();return d}catch{state.cloud.ready=false;updateCloudUi();throw Error('Neon status is unavailable. Check that the VOX server is running.')}}

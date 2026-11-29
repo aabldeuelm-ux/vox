@@ -40,6 +40,13 @@ const PLACEHOLDER_VALUES = new Set([
 const MISSING_GROQ = "AI features need server-side configuration. Add GROQ_API_KEY to the server environment; typed tools and local storage remain available.";
 const MISSING_DATABASE = "Neon storage needs server-side configuration. Add DATABASE_URL to the server environment; local storage remains available.";
 const MISSING_AUTH = "Neon sign-in needs server-side configuration. Add NEON_AUTH_BASE_URL and NEON_AUTH_COOKIE_SECRET to the server environment.";
+const GROQ_CHAT_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions";
+const GROQ_MODELS_ENDPOINT = "https://api.groq.com/openai/v1/models";
+const DEFAULT_GROQ_CHAT_MODEL = "openai/gpt-oss-20b";
+const DEFAULT_GROQ_VISION_MODEL = "qwen/qwen3.8-27b";
+const DEFAULT_GROQ_STT_MODEL = "whisper-large-v3-turbo";
+const MODELS_CACHE_MS = 10 * 60_000;
+let groqModelsCache = { at: 0, ids: new Set() };
 
 function isConfigured(value) {
   return typeof value === "string" && Boolean(value.trim()) && !PLACEHOLDER_VALUES.has(value.trim().toLowerCase());
@@ -47,6 +54,127 @@ function isConfigured(value) {
 function groqReady() { return isConfigured(process.env.GROQ_API_KEY); }
 function neonReady() { return isConfigured(process.env.DATABASE_URL); }
 function neonAuthReady() { return isConfigured(process.env.NEON_AUTH_BASE_URL) && isConfigured(process.env.NEON_AUTH_COOKIE_SECRET); }
+
+function configuredModel(value, fallback) {
+  return isConfigured(value) ? String(value).trim() : fallback;
+}
+
+async function groqSupportedModels() {
+  if (!groqReady()) return null;
+  const now = Date.now();
+  if (groqModelsCache.ids.size && now - groqModelsCache.at < MODELS_CACHE_MS) return groqModelsCache.ids;
+  try {
+    const response = await fetch(GROQ_MODELS_ENDPOINT, {
+      headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}` }
+    });
+    if (!response.ok) return null;
+    const data = await response.json();
+    const ids = new Set((data.data || []).map(model => model.id).filter(Boolean));
+    groqModelsCache = { at: now, ids };
+    return ids;
+  } catch {
+    return null;
+  }
+}
+
+function groqErrorInfo(status, bodyText) {
+  let code = null;
+  let providerMessage = "";
+  try {
+    const data = JSON.parse(bodyText);
+    code = data?.error?.code || null;
+    providerMessage = String(data?.error?.message || "");
+  } catch {}
+  const signature = `${code || ""} ${providerMessage}`.toLowerCase();
+  if (status === 401 || signature.includes("invalid_api_key") || signature.includes("invalid authorization")) {
+    return { category: "authentication", code: code || "AUTHENTICATION_FAILED", status: 502, message: "AI provider authentication failed. Check the server-side GROQ_API_KEY." };
+  }
+  if (status === 429 || signature.includes("rate_limit") || signature.includes("quota")) {
+    return { category: "rate_limit", code: code || "RATE_LIMITED", status: 429, message: "VOX has reached the AI usage limit. Try again later." };
+  }
+  if (status === 404 || code === "model_not_found" || signature.includes("does not exist") || signature.includes("do not have access")) {
+    return { category: "model", code: code || "MODEL_UNAVAILABLE", status: 502, message: "The configured AI model is unavailable. VOX switched to a supported model." };
+  }
+  if (status === 400 || signature.includes("invalid_request") || signature.includes("image_url") || signature.includes("unsupported")) {
+    return { category: "request_format", code: code || "REQUEST_REJECTED", status: 502, message: "The AI provider rejected the request format." };
+  }
+  if (status >= 500) {
+    return { category: "provider", code: code || "PROVIDER_UNAVAILABLE", status: 502, message: "The AI provider is temporarily unavailable." };
+  }
+  return { category: "provider", code: code || "AI_PROVIDER_ERROR", status: 502, message: "AI provider request failed." };
+}
+
+function groqFailure(error) {
+  if (error?.groq) return error.groq;
+  return { category: "network", code: "NETWORK_ERROR", status: 502, message: "VOX could not reach the AI provider. Check server network access." };
+}
+
+function groqErrorResponse(res, error, context) {
+  const info = groqFailure(error);
+  console.error(`${context}: category=${info.category} code=${info.code}`);
+  return res.status(info.status).json({ error: info.message, code: info.code, category: info.category });
+}
+
+async function groqChatCompletion({ model, messages, responseFormat = true, temperature = 0.1 }) {
+  let response;
+  try {
+    response = await fetch(GROQ_CHAT_ENDPOINT, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        temperature,
+        ...(responseFormat ? { response_format: { type: "json_object" } } : {}),
+        messages
+      })
+    });
+  } catch {
+    const error = new Error("AI provider network error");
+    error.groq = { category: "network", code: "NETWORK_ERROR", status: 502, message: "VOX could not reach the AI provider. Check server network access." };
+    throw error;
+  }
+  if (!response.ok) {
+    const info = groqErrorInfo(response.status, await response.text());
+    const error = new Error(info.message);
+    error.groq = info;
+    throw error;
+  }
+  let payload;
+  try { payload = await response.json(); } catch {
+    const error = new Error("AI provider response error");
+    error.groq = { category: "network", code: "NETWORK_ERROR", status: 502, message: "VOX could not reach the AI provider. Check server network access." };
+    throw error;
+  }
+  const content = payload.choices?.[0]?.message?.content;
+  if (!content) {
+    const error = new Error("AI provider returned an empty response");
+    error.groq = { category: "provider", code: "EMPTY_RESPONSE", status: 502, message: "AI provider returned an empty response." };
+    throw error;
+  }
+  return { content, model: payload.model || model };
+}
+
+function parseGroqJson(content) {
+  try { return extractJson(content); } catch {
+    const error = new Error("AI provider returned invalid JSON");
+    error.groq = { category: "response_format", code: "INVALID_JSON", status: 502, message: "AI provider returned an invalid response format." };
+    throw error;
+  }
+}
+
+async function groqChatWithModelFallback({ configured, fallback, messages, responseFormat = true, temperature = 0.1 }) {
+  const supported = await groqSupportedModels();
+  let model = configuredModel(configured, fallback);
+  if (supported && supported.size && !supported.has(model) && supported.has(fallback)) model = fallback;
+  try {
+    return await groqChatCompletion({ model, messages, responseFormat, temperature });
+  } catch (error) {
+    if (error.groq?.code === "model_not_found" && model !== fallback && (!supported || supported.has(fallback))) {
+      return await groqChatCompletion({ model: fallback, messages, responseFormat, temperature });
+    }
+    throw error;
+  }
+}
 
 app.disable("x-powered-by");
 app.use(helmet({
@@ -560,37 +688,21 @@ app.post("/api/analyze-image", async (req, res) => {
   }
 
   try {
-    const endpoint = "https://api.groq.com/openai/v1/chat/completions";
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${process.env.GROQ_API_KEY}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        model: process.env.GROQ_VISION_MODEL || "meta-llama/llama-4-scout-17b-16e-instruct",
-        temperature: 0.1,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: `${TASK_PROMPTS[task]} Respond in ${language} where appropriate, but preserve names, numbers and dates exactly as seen.` },
-          { role: "user", content: [
-            { type: "text", text: `Analyze this image for task: ${task}. Be conservative and explicit about uncertainty.` },
-            { type: "image_url", image_url: { url: image, detail: "high" } }
-          ]}
-        ]
-      })
+    const { content, model } = await groqChatWithModelFallback({
+      configured: process.env.GROQ_VISION_MODEL,
+      fallback: DEFAULT_GROQ_VISION_MODEL,
+      responseFormat: false,
+      messages: [
+        { role: "system", content: `${TASK_PROMPTS[task]} Respond in ${language} where appropriate, but preserve names, numbers and dates exactly as seen.` },
+        { role: "user", content: [
+          { type: "text", text: `Analyze this image for task: ${task}. Be conservative and explicit about uncertainty.` },
+          { type: "image_url", image_url: { url: image, detail: "high" } }
+        ]}
+      ]
     });
-    if (!response.ok) {
-      const detail = await response.text();
-      return res.status(502).json({ error: "AI provider request failed.", detail: detail.slice(0, 500) });
-    }
-    const payload = await response.json();
-    const content = payload.choices?.[0]?.message?.content;
-    if (!content) throw new Error("AI provider returned an empty response");
-    return res.json({ ok: true, task, result: extractJson(content) });
+    return res.json({ ok: true, task, model, result: parseGroqJson(content) });
   } catch (error) {
-    console.error("Image analysis error:", error.message);
-    return res.status(502).json({ error: "Could not analyze this image. Please try again when the AI service is configured and available." });
+    return groqErrorResponse(res, error, "Image analysis");
   }
 });
 
@@ -650,35 +762,27 @@ async function requestDocumentExplanation({ imageDataUrl, documentText, language
   const lang = VOX_LANGUAGES.has(language) ? language : "English";
   const userContent = imageDataUrl
     ? [
-        { type: "text", text: `Explain this document image. Respond in ${lang} where appropriate, but preserve names, numbers, dates and amounts exactly as printed.` },
+        { type: "text", text: `Explain this document image. Respond in ${lang} where appropriate, but preserve names, numbers, dates and amounts exactly as printed. Return only a JSON object.` },
         { type: "image_url", image_url: { url: imageDataUrl, detail: "high" } }
       ]
     : [{ type: "text", text: `${source === "pdf" ? "Text extracted from a PDF" : "Document text"}:\n\n${documentText}\n\nRespond in ${lang} where appropriate, but preserve names, numbers, dates and amounts exactly as printed.` }];
 
+  const hasImage = Boolean(imageDataUrl);
   try {
-    const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: process.env.GROQ_VISION_MODEL || "meta-llama/llama-4-scout-17b-16e-instruct",
-        temperature: 0.1,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: `${DOCUMENT_EXPLAINER_PROMPT}\nRespond in ${lang} where appropriate.` },
-          { role: "user", content: userContent }
-        ]
-      })
+    const { content, model } = await groqChatWithModelFallback({
+      configured: hasImage ? process.env.GROQ_VISION_MODEL : process.env.GROQ_CHAT_MODEL,
+      fallback: hasImage ? DEFAULT_GROQ_VISION_MODEL : DEFAULT_GROQ_CHAT_MODEL,
+      responseFormat: !hasImage,
+      messages: [
+        { role: "system", content: `${DOCUMENT_EXPLAINER_PROMPT}\nRespond in ${lang} where appropriate.` },
+        { role: "user", content: userContent }
+      ]
     });
-    if (!response.ok) {
-      return { status: response.status === 429 ? 429 : 502, error: response.status === 429 ? "VOX has reached the AI usage limit. Try again later." : "AI document analysis failed. Check the server model configuration and try again." };
-    }
-    const payload = await response.json();
-    const content = payload.choices?.[0]?.message?.content;
-    if (!content) throw new Error("AI provider returned an empty response");
-    return { ok: true, source, result: normalizeDocumentExplanation(extractJson(content)) };
+    return { ok: true, source, model, result: normalizeDocumentExplanation(parseGroqJson(content)) };
   } catch (error) {
-    console.error("Document explainer:", error.message);
-    return { status: 502, error: "VOX could not explain this document right now. Please try again or check the original document." };
+    const info = groqFailure(error);
+    console.error(`Document explainer: category=${info.category} code=${info.code}`);
+    return { status: info.status, error: info.message, code: info.code, category: info.category };
   }
 }
 
@@ -716,7 +820,7 @@ app.post("/api/explain-document", async (req, res) => {
     language,
     source: imageDataUrl ? "image" : "text"
   });
-  if (explained.error) return res.status(explained.status).json({ error: explained.error });
+  if (explained.error) return res.status(explained.status).json({ error: explained.error, code: explained.code, category: explained.category });
   return res.json(explained);
 });
 
@@ -758,7 +862,7 @@ app.post("/api/explain-pdf", async (req, res) => {
   }
 
   const explained = await requestDocumentExplanation({ documentText: extractedText, language, source: "pdf" });
-  if (explained.error) return res.status(explained.status).json({ error: explained.error });
+  if (explained.error) return res.status(explained.status).json({ error: explained.error, code: explained.code, category: explained.category });
   return res.json({ ...explained, pages: pageCount });
 });
 
@@ -783,26 +887,24 @@ async function callGroqChat({ message, language = "English", history = [], works
     ? history.slice(-8).filter(m => m && ["user", "assistant"].includes(m.role) && typeof m.content === "string")
       .map(m => ({ role: m.role, content: m.content.slice(0, 3000) }))
     : [];
-  const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: process.env.GROQ_CHAT_MODEL || "openai/gpt-oss-20b",
+  try {
+    const { content, model } = await groqChatWithModelFallback({
+      configured: process.env.GROQ_CHAT_MODEL,
+      fallback: DEFAULT_GROQ_CHAT_MODEL,
+      responseFormat: false,
       temperature: 0.2,
       messages: [
         { role: "system", content: `${WORKSPACE_PROMPTS[workspace] || WORKSPACE_PROMPTS.general}\nVOX base rules: ${VOX_SYSTEM}\nRespond in ${lang}.` },
         ...safeHistory,
         { role: "user", content: message.trim().slice(0, 6000) }
       ]
-    })
-  });
-  if (!response.ok) {
-    return { status: response.status === 429 ? 429 : 502, error: response.status === 429 ? "VOX has reached the AI usage limit. Try again later." : "Groq chat request failed. Check the server model configuration." };
+    });
+    return { ok: true, answer: content, model };
+  } catch (error) {
+    const info = groqFailure(error);
+    console.error(`Groq chat: category=${info.category} code=${info.code}`);
+    return { status: info.status, error: info.message, code: info.code, category: info.category };
   }
-  const data = await response.json();
-  const answer = data.choices?.[0]?.message?.content;
-  if (!answer) throw new Error("Empty Groq response");
-  return { ok: true, answer, model: data.model };
 }
 
 function validateChatRequest(req, res) {
@@ -824,7 +926,7 @@ app.post("/api/chat", async (req, res) => {
   const workspace = Object.hasOwn(WORKSPACE_PROMPTS, req.body?.workspace) ? req.body.workspace : "general";
   try {
     const answer = await callGroqChat({ ...request, workspace });
-    if (answer.error) return res.status(answer.status).json({ error: answer.error });
+    if (answer.error) return res.status(answer.status).json({ error: answer.error, code: answer.code, category: answer.category });
     return res.json(answer);
   } catch (error) {
     console.error("Groq chat:", error.message);
@@ -840,7 +942,7 @@ app.post("/api/assistant", async (req, res) => {
   const routedBy = Object.hasOwn(WORKSPACE_PROMPTS, requested) ? "explicit" : "keywords";
   try {
     const answer = await callGroqChat({ ...request, workspace });
-    if (answer.error) return res.status(answer.status).json({ error: answer.error });
+    if (answer.error) return res.status(answer.status).json({ error: answer.error, code: answer.code, category: answer.category });
     return res.json({ ...answer, workspace, routedBy });
   } catch (error) {
     console.error("Groq assistant:", error.message);
