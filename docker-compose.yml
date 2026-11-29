@@ -1,0 +1,14 @@
+services:
+  vox-access:
+    build: .
+    container_name: vox-access
+    ports:
+      - "3000:8080"
+    env_file:
+      - .env
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true

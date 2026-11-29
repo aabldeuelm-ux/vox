@@ -1,0 +1,21 @@
+{
+  "name": "vox-access",
+  "version": "3.0.0",
+  "private": true,
+  "description": "VOX accessibility assistant prototype with Groq integration and optional Neon cloud storage",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js",
+    "check": "node --check server.js && node --check public/app.js"
+  },
+  "dependencies": {
+    "@neon/auth": "^0.8.2",
+    "@neondatabase/serverless": "^1.2.2",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "express-rate-limit": "^7.5.0",
+    "helmet": "^8.0.0",
+    "pdf-parse": "1.1.1"
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "name": "VOX Access",
+  "short_name": "VOX",
+  "description": "Voice-first accessibility assistant with General, Farm, Access and Fix workspaces",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "categories": ["accessibility", "productivity", "education"],
+  "background_color": "#111225",
+  "theme_color": "#111225",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    { "name": "General assistant", "short_name": "General", "url": "/#general" },
+    { "name": "Farm assistant", "short_name": "Farm", "url": "/#farm" },
+    { "name": "Access workspace", "short_name": "Access", "url": "/#access" },
+    { "name": "Fix assistant", "short_name": "Fix", "url": "/#fix" },
+    { "name": "Documents", "short_name": "Documents", "url": "/#documents" }
+  ]
+}
