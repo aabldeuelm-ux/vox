@@ -10,17 +10,18 @@ const savedReminders=cleanRecords(safeRead('vox.reminders',[]),['id','title','wh
 const savedContacts=cleanRecords(safeRead('vox.contacts',[]),['id','name','phone']);
 const savedHistories=safeRead('vox.history',{});
 const state={page:'home',docImage:null,docPdf:null,docContext:null,visionImage:null,healthImage:null,stream:null,recorder:null,chunks:[],histories:savedHistories&&typeof savedHistories==='object'&&!Array.isArray(savedHistories)?savedHistories:{},speechRate:.95,reminders:savedReminders,contacts:savedContacts,prefs:safeRead('vox.prefs',{}),chatLast:'',chatBusy:{},chatControllers:{},historyGenerations:{},lastReplies:{},cloud:{configured:false,authConfigured:false,authProjectConfigured:false,authenticated:false,user:null,ready:false,authCookiePresent:false,sessionDataCookiePresent:false,sessionStamp:'',sessionStampSupported:false,syncPaused:false,syncMessage:''}};
-let cloudSyncTimer=null,cloudQueue=Promise.resolve(),cloudSessionEpoch=0,cloudSessionUser='',cloudSessionStampCached='',cloudPendingPushes=0,cloudAbortController=null,cloudReconciling=false;
+let cloudSyncTimer=null,cloudQueue=Promise.resolve(),cloudSessionEpoch=0,cloudSessionUser='',cloudSessionStampCached='',cloudPendingPushes=0,cloudAbortController=null,cloudReconciling=false,cloudSnapshotOwner='',cloudPendingSnapshot=null;
 function cloudActive(){return !!(state.cloud.authenticated&&state.cloud.configured)}
 function cloudUserId(){return cloudActive()?(state.cloud.user?.id||''):''}
 function cloudSessionStamp(){return cloudActive()?(state.cloud.sessionStamp||''):''}
 function cloudSessionBound(){return cloudActive()&&state.cloud.sessionStampSupported!==false&&!!cloudUserId()&&!!cloudSessionStamp()}
 function cloudSyncSuppressed(){return !!(state.cloud.syncPaused||state.cloud.sessionStampSupported===false)}
 function cloudSuppressionMessage(){if(state.cloud.syncMessage)return state.cloud.syncMessage;if(state.cloud.sessionStampSupported===false)return'This VOX server does not support session-bound cloud saves. Update the server, then reload VOX. Your data is still saved in this browser.';return'Cloud saving is paused. Reload VOX data before saving again.'}
-function cloudReadyForSession(){return cloudSessionBound()&&state.cloud.ready&&!cloudSyncSuppressed()}
-function invalidateCloudQueue(){cloudSessionEpoch++;clearTimeout(cloudSyncTimer);cloudSyncTimer=null;cloudAbortController?.abort();cloudAbortController=null}
-function noteCloudSession(){const id=cloudUserId(),stamp=cloudSessionStamp();if(id!==cloudSessionUser||stamp!==cloudSessionStampCached){cloudSessionUser=id;cloudSessionStampCached=stamp;invalidateCloudQueue()}}
-function pauseCloudSync(message){state.cloud.ready=false;state.cloud.syncPaused=true;state.cloud.syncMessage=message||cloudSuppressionMessage();invalidateCloudQueue();updateCloudUi()}
+function cloudSnapshotOwnerMatches(){return !!(cloudActive()&&!!cloudSnapshotOwner&&cloudSnapshotOwner===cloudUserId())}
+function cloudReadyForSession(){return cloudSessionBound()&&cloudSnapshotOwnerMatches()&&state.cloud.ready&&!cloudSyncSuppressed()}
+function invalidateCloudQueue({preservePending=false}={}){if(preservePending&&cloudSnapshotOwnerMatches())cloudPendingSnapshot=snapshotForCloud();else if(preservePending)cloudPendingSnapshot=null;cloudSessionEpoch++;clearTimeout(cloudSyncTimer);cloudSyncTimer=null;cloudAbortController?.abort();cloudAbortController=null}
+function noteCloudSession(){const id=cloudUserId(),stamp=cloudSessionStamp();if(id!==cloudSessionUser||stamp!==cloudSessionStampCached){const accountChanged=id!==cloudSessionUser;if(accountChanged&&(!cloudSnapshotOwner||cloudSnapshotOwner!==id)&&state.cloud.sessionStampSupported!==false){state.cloud.ready=false;state.cloud.syncPaused=true;state.cloud.syncMessage='Cloud sign-in changed. Reload VOX data for this account before saving again.';cloudPendingSnapshot=null}cloudSessionUser=id;cloudSessionStampCached=stamp;invalidateCloudQueue();updateCloudUi()}}
+function pauseCloudSync(message,{keepPending=false}={}){state.cloud.ready=false;state.cloud.syncPaused=true;state.cloud.syncMessage=message||cloudSuppressionMessage();invalidateCloudQueue({preservePending:keepPending});updateCloudUi()}
 function resumeCloudSync(){state.cloud.syncPaused=false;state.cloud.syncMessage='';updateCloudUi()}
 function toIsoWhen(value){const d=new Date(value);return Number.isNaN(d.getTime())?String(value||''):d.toISOString()}
 function toLocalInput(value){const d=new Date(value);if(Number.isNaN(d.getTime()))return '';return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16)}
@@ -308,12 +309,40 @@ $('#contactClearAll').onclick=()=>{if(!state.contacts.length){toast('There are n
 $('#saveSettings').onclick=()=>{state.prefs={profile:$('#profile').value,rate:$('#speechRate').value,large:$('#largeText').checked,contrast:$('#highContrast').checked,motion:$('#reduceMotion').checked,autoSpeak:$('#autoSpeak').checked,language:$('#language').value};safeWrite('vox.prefs',state.prefs);applyPrefs();scheduleCloudSync();toast(`Accessibility preferences saved ${cloudActive()?'to your Neon account and this device':'in this browser'}.`)};
 function applyPrefs(){const p=state.prefs;document.body.classList.toggle('large-text',!!p.large);document.body.classList.toggle('high-contrast',!!p.contrast);document.body.classList.toggle('reduce-motion',!!p.motion);document.body.classList.toggle('profile-blind',p.profile==='blind');document.body.classList.toggle('profile-elderly',p.profile==='elderly');$('#profileName').textContent=p.profile==='blind'?'Voice-first profile':p.profile==='elderly'?'Simplified profile':'Your companion';$('#profileMode').textContent=p.profile==='blind'?'Blind / low vision':p.profile==='elderly'?'Elderly / simplified':'Standard experience';$('#profile').value=p.profile||'standard';$('#speechRate').value=p.rate||.95;$('#largeText').checked=!!p.large;$('#highContrast').checked=!!p.contrast;$('#reduceMotion').checked=!!p.motion;$('#autoSpeak').checked=!!p.autoSpeak;if(p.language)$('#language').value=p.language}applyPrefs();
 $('#language').addEventListener('change',()=>{state.prefs.language=$('#language').value;safeWrite('vox.prefs',state.prefs);scheduleCloudSync()});
-$('#clearAllLocal').onclick=async()=>{const cloud=cloudActive();if(!confirm(cloud?'Delete all VOX data from this device and your Neon account? This cannot be undone.':'Delete all VOX data saved in this browser?'))return;invalidateCloudQueue();let cloudDeleted=false;if(cloud){try{const r=await fetch('/api/state',{method:'DELETE'});cloudDeleted=r.ok;if(!r.ok){const d=await r.json().catch(()=>({}));toast(d.error||'Neon data could not be deleted.')}}catch{toast('Neon data could not be deleted.')}}['vox.reminders','vox.contacts','vox.history','vox.prefs','vox.theme'].forEach(k=>localStorage.removeItem(k));state.reminders=[];state.contacts=[];allHistoryKeys().forEach(invalidateHistory);state.histories={};state.prefs={};state.chatLast='';state.lastReplies={};state.cloud.ready=false;state.cloud.syncPaused=false;state.cloud.syncMessage='';document.body.classList.remove('light');applyPrefs();renderReminders();renderContacts();Object.keys(CHAT_CONFIG).forEach(renderHistory);updateCloudUi();toast(cloud&&cloudDeleted?'All VOX data was deleted from your Neon account and this device.':'All VOX data was deleted from this device.')};
+$('#clearAllLocal').onclick=async()=>{
+  const cloud=cloudActive();
+  if(!confirm(cloud?'Delete all VOX data from this device and your Neon account? This cannot be undone.':'Delete all VOX data saved in this browser?'))return;
+  if(cloud)pauseCloudSync('Clearing Neon cloud data…');else invalidateCloudQueue();
+  state.cloud.ready=false;
+  let cloudDeleted=false,cloudError='';
+  if(cloud){
+    noteCloudSession();
+    const userId=cloudSessionUser,sessionStamp=cloudSessionStampCached;
+    if(!cloudSessionBound()||!userId||!sessionStamp)cloudError='Cloud sign-in changed. Reload VOX data for this account before deleting cloud data.';
+    else{
+      try{
+        const r=await fetch('/api/state',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({expectedUserId:userId,expectedSession:sessionStamp})});
+        const d=await r.json().catch(()=>({}));
+        if(r.ok)cloudDeleted=true;
+        else if(d.code==='CLIENT_RELOAD_REQUIRED')cloudError='This browser tab is out of date. Reload VOX to continue cloud deletion.';
+        else if(d.code==='SESSION_MISMATCH')cloudError='Cloud sign-in changed. Reload VOX data for this account before deleting cloud data.';
+        else cloudError=d.error||'Neon data could not be deleted.';
+      }catch{cloudError='Neon data could not be deleted.'}
+    }
+  }
+  ['vox.reminders','vox.contacts','vox.history','vox.prefs','vox.theme'].forEach(k=>localStorage.removeItem(k));
+  state.reminders=[];state.contacts=[];allHistoryKeys().forEach(invalidateHistory);state.histories={};state.prefs={};state.chatLast='';state.lastReplies={};
+  if(cloudDeleted){cloudSnapshotOwner=cloudSessionUser;cloudPendingSnapshot=null;state.cloud.ready=cloudSessionBound();resumeCloudSync()}
+  else if(cloud)pauseCloudSync(cloudError||'Neon data could not be deleted. Reload VOX data before saving again.');
+  else{state.cloud.syncPaused=false;state.cloud.syncMessage=''}
+  document.body.classList.remove('light');applyPrefs();renderReminders();renderContacts();Object.keys(CHAT_CONFIG).forEach(renderHistory);updateCloudUi();
+  toast(cloud&&cloudDeleted?'All VOX data was deleted from your Neon account and this device.':cloud?`Neon data was not deleted. ${cloudError} Local data was deleted from this device.`:'All VOX data was deleted from this device.')
+};
 
 function updateCloudUi(){const active=cloudActive(),suppressed=cloudSyncSuppressed(),stale=!!(!active&&(state.cloud.authCookiePresent||state.cloud.sessionDataCookiePresent)),chip=$('#storageChip'),el=$('#cloudState'),signIn=$('#authSignIn'),signUp=$('#authSignUp'),signOut=$('#authSignOut'),upload=$('#cloudUpload'),reload=$('#cloudReload');if(chip){chip.textContent=active?(suppressed?'Storage: Neon sync paused':'Storage: Neon account'):'Storage: local only';chip.classList.toggle('offline',!active||suppressed)}if(el){if(active&&suppressed)el.textContent=cloudSuppressionMessage();else if(active)el.textContent=`Neon cloud storage is active for ${state.cloud.user?.email||state.cloud.user?.name||'your account'}. Changes sync automatically.`;else if(stale)el.textContent='A stale Neon sign-in cookie is present in this browser. Local storage is active; choose “Clear stale sign-in” to remove it.';else if(state.cloud.authConfigured&&state.cloud.authProjectConfigured===false)el.textContent='Neon Auth has no project configuration for this database branch. Re-enable Managed Better Auth in the Neon Console, then copy the current Auth URL and restart VOX. Local storage is active.';else if(state.cloud.configured&&!state.cloud.authConfigured)el.textContent='DATABASE_URL is configured, but Neon sign-in is not. Local mode is active; add NEON_AUTH_BASE_URL and NEON_AUTH_COOKIE_SECRET to enable sync.';else if(!state.cloud.configured)el.textContent='Local storage is active. Add DATABASE_URL and Neon Auth settings on the server to enable per-account sync.';else el.textContent='Neon is configured but not signed in. Local mode is active.'}if(signIn)signIn.classList.toggle('hidden',active);if(signUp)signUp.classList.toggle('hidden',active);if(signOut){signOut.classList.toggle('hidden',!(active||stale));signOut.textContent=stale?'Clear stale sign-in':'Sign out'}if(upload)upload.classList.toggle('hidden',!active);if(reload)reload.classList.toggle('hidden',!active)}
 function applyCloudState(cloudState){const src=cloudState&&typeof cloudState==='object'?cloudState:{};const prefs=src.settings&&typeof src.settings==='object'?{...src.settings}:{};const theme=prefs.theme==='light'?'light':'dark';delete prefs.theme;state.prefs=prefs;if(src.profile?.profile&&!state.prefs.profile)state.prefs.profile=src.profile.profile;localStorage.setItem('vox.theme',theme);document.body.classList.toggle('light',theme==='light');state.reminders=cleanRecords((Array.isArray(src.reminders)?src.reminders:[]).map(r=>({...r,when:toLocalInput(r.when)})),['id','title','when']).slice(0,200);state.contacts=cleanRecords(Array.isArray(src.contacts)?src.contacts:[],['id','name','phone']).slice(0,200);const histories={},seen=new Set();Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{const ws=cfg.historyKey||key;if(seen.has(ws))return;seen.add(ws);histories[ws]=cleanRecords(Array.isArray(src.histories?.[ws])?src.histories[ws]:[],['role','content']).slice(-60).map(m=>({role:m.role,content:m.content}))});allHistoryKeys().forEach(invalidateHistory);state.histories=histories;persistLocal();applyPrefs();renderReminders();renderContacts();Object.keys(CHAT_CONFIG).forEach(renderHistory);updateCloudUi()}
 async function pullCloudState(notify=true){
-  const pendingSnapshot=cloudPendingPushes>0?snapshotForCloud():null;
+  const pendingSnapshot=cloudPendingPushes>0&&cloudSnapshotOwnerMatches()?snapshotForCloud():null;
   invalidateCloudQueue();
   const epoch=cloudSessionEpoch,userId=cloudSessionUser,sessionStamp=cloudSessionStampCached;
   try{
@@ -322,26 +351,39 @@ async function pullCloudState(notify=true){
     if(!r.ok)throw Error(d.error||'Neon data could not be loaded.');
     if(d.sessionStampSupported!==true){pauseCloudSync('This VOX server does not support session-bound cloud saves. Update the server, then reload VOX. Your data is still saved in this browser.');return {ok:false,suppressed:true,error:cloudSuppressionMessage()}}
     if(epoch!==cloudSessionEpoch||!cloudSessionBound()||!userId||!sessionStamp||!d.user||d.user.id!==userId)return {ok:false,discarded:true};
-    state.cloud.sessionStampSupported=true;state.cloud.ready=true;resumeCloudSync();applyCloudState(d.state);if(notify)toast('Neon cloud data loaded on this device.');return {ok:true};
+    state.cloud.sessionStampSupported=true;state.cloud.ready=true;cloudSnapshotOwner=userId;cloudPendingSnapshot=null;resumeCloudSync();applyCloudState(d.state);if(notify)toast('Neon cloud data loaded on this device.');return {ok:true};
   }catch(e){
     if(pendingSnapshot&&epoch===cloudSessionEpoch&&userId===cloudSessionUser&&sessionStamp===cloudSessionStampCached&&cloudReadyForSession())enqueueCloudPush(pendingSnapshot).catch(()=>{});
     throw e;
   }
 }
-function enqueueCloudPush(snapshot=snapshotForCloud()){
+function enqueueCloudPush(snapshot=snapshotForCloud(),owner=cloudSnapshotOwner){
   const epoch=cloudSessionEpoch,userId=cloudSessionUser,sessionStamp=cloudSessionStampCached;
+  if(!owner){const message='Cloud data has not been loaded for this account. Reload VOX data before saving again.';pauseCloudSync(message);return Promise.resolve({ok:false,discarded:true,error:message})}
+  if(owner!==userId){const message='Cloud sign-in changed. Reload VOX data for this account before saving again.';pauseCloudSync(message);return Promise.resolve({ok:false,discarded:true,error:message})}
   cloudPendingPushes++;
   const job=cloudQueue.then(async()=>{
-    if(epoch!==cloudSessionEpoch||cloudSyncSuppressed())return {ok:false,discarded:true,error:cloudSuppressionMessage()};
+    if(epoch!==cloudSessionEpoch||cloudSyncSuppressed())return {ok:false,discarded:true,error:cloudSuppressionMessage()||'Cloud save skipped.'};
+    if(owner!==cloudSessionUser||owner!==cloudSnapshotOwner)return {ok:false,discarded:true,error:'Cloud save skipped because the account changed.'};
     const controller=new AbortController();cloudAbortController=controller;
     try{
       const sessionResponse=await fetch('/api/session',{cache:'no-store',signal:controller.signal});
       const session=await sessionResponse.json().catch(()=>({}));
       if(!sessionResponse.ok)throw Error(session.error||'Neon session is unavailable.');
+      if(session.sessionStampSupported===false){const message='This VOX server does not support session-bound cloud saves. Update the server, then reload VOX. Your data is still saved in this browser.';pauseCloudSync(message);return {ok:false,discarded:true,suppressed:true,error:message}}
       const sessionUser=session.authenticated&&session.databaseConfigured?(session.user?.id||''):'';
       const nextStamp=session.authenticated?(session.sessionStamp||''):'';
-      if(!cloudReadyForSession()||!sessionUser||sessionUser!==userId||!nextStamp||nextStamp!==sessionStamp||epoch!==cloudSessionEpoch)return {ok:false,discarded:true,error:'Cloud save skipped because the account changed.'};
-      const r=await fetch('/api/state',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({...snapshot,expectedUserId:userId,expectedSession:sessionStamp}),signal:controller.signal});
+      if(!sessionUser||!nextStamp){const message='Cloud sign-in is no longer active. Reload VOX data before saving again.';pauseCloudSync(message);return {ok:false,discarded:true,accountMismatch:true,error:message}}
+      if(sessionUser!==owner||owner!==userId){const message='Cloud sign-in changed. Reload VOX data for this account before saving again.';pauseCloudSync(message);return {ok:false,discarded:true,accountMismatch:true,error:message}}
+      if(!cloudReadyForSession()||epoch!==cloudSessionEpoch)return {ok:false,discarded:true,error:'Cloud save skipped because the account changed.'};
+      if(nextStamp!==sessionStamp){
+        const message='Cloud sign-in changed; refreshing cloud sync.';
+        state.cloud.sessionStamp=nextStamp;
+        pauseCloudSync(message,{keepPending:true});
+        noteCloudSession();
+        return {ok:false,discarded:true,sessionMismatch:true,error:message};
+      }
+      const r=await fetch('/api/state',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({...snapshot,expectedUserId:owner,expectedSession:sessionStamp}),signal:controller.signal});
       const d=await r.json().catch(()=>({}));
       if(!r.ok){
         if(d.code==='SESSION_MISMATCH'){
@@ -356,6 +398,8 @@ function enqueueCloudPush(snapshot=snapshotForCloud()){
         }
         throw Error(d.error||'Neon data could not be saved.');
       }
+      cloudSnapshotOwner=owner;
+      cloudPendingSnapshot=null;
       return {ok:true,storage:d.storage||'neon'};
     }catch(e){
       if(controller.signal.aborted||epoch!==cloudSessionEpoch)return {ok:false,discarded:true,error:'Cloud save skipped because the account changed.'};
@@ -365,17 +409,34 @@ function enqueueCloudPush(snapshot=snapshotForCloud()){
   cloudQueue=job.catch(()=>{});
   return job.finally(()=>{cloudPendingPushes=Math.max(0,cloudPendingPushes-1)});
 }
-async function reconcileCloudSession(){
+async function reconcileCloudSession(snapshot=snapshotForCloud(),owner=cloudSnapshotOwner){
   if(cloudReconciling)return {ok:false,discarded:true,error:'Cloud save skipped while the sign-in is refreshing.'};
+  if(!owner)return {ok:false,discarded:true,error:'Cloud data has not been loaded for this account. Reload VOX data before saving again.'};
   cloudReconciling=true;
   try{
     await refreshCloud({rebind:true,silent:true});
+    const currentUser=cloudUserId();
+    if(!currentUser||currentUser!==owner){const message='Cloud sign-in changed. Reload VOX data for this account before saving again.';pauseCloudSync(message);return {ok:false,discarded:true,error:message}}
     if(!cloudReadyForSession())return {ok:false,discarded:true,error:cloudSuppressionMessage()||'Cloud save skipped because the account or sign-in changed.'};
     resumeCloudSync();
-    return await enqueueCloudPush(snapshotForCloud());
+    const result=await enqueueCloudPush(snapshot,owner);
+    if(result.ok){cloudSnapshotOwner=currentUser;cloudPendingSnapshot=null}
+    return result;
   }catch(e){
-    pauseCloudSync('Neon session could not be refreshed. Reload VOX data before saving again.');
+    pauseCloudSync('Neon session could not be refreshed. Reload VOX data before saving again.',{keepPending:owner===cloudUserId()});
     return {ok:false,discarded:true,error:cloudSuppressionMessage()};
+  }finally{cloudReconciling=false}
+}
+async function replayPendingCloudSnapshot(){
+  if(cloudReconciling||!cloudPendingSnapshot||!cloudSnapshotOwner||!cloudSnapshotOwnerMatches()||!cloudReadyForSession())return false;
+  cloudReconciling=true;
+  try{
+    const snapshot=cloudPendingSnapshot,owner=cloudSnapshotOwner;
+    cloudPendingSnapshot=null;
+    resumeCloudSync();
+    const result=await enqueueCloudPush(snapshot,owner);
+    if(!result.ok&&!result.discarded)pauseCloudSync('Neon session could not be restored. Reload VOX data before saving again.',{keepPending:true});
+    return true;
   }finally{cloudReconciling=false}
 }
 async function pushCloudState(notify=true){
@@ -400,11 +461,14 @@ async function pushCloudState(notify=true){
     if(notify)toast(result.error);
     return result;
   }
-  let result=await enqueueCloudPush();
-  if(result.sessionMismatch)result=await reconcileCloudSession();
+  const owner=cloudSnapshotOwner;
+  if(!owner){const result={ok:false,discarded:true,error:'Cloud data has not been loaded for this account. Reload VOX data before saving again.'};if(notify)toast(result.error);return result}
+  const snapshot=snapshotForCloud();
+  let result=await enqueueCloudPush(snapshot,owner);
+  if(result.sessionMismatch)result=await reconcileCloudSession(snapshot,owner);
   if(notify){
     if(result.ok&&result.storage)toast('VOX data saved to your Neon account.');
-    else if(!result.ok&&!result.discarded&&!result.suppressed)toast(result.error);
+    else if(!result.ok&&(!result.discarded||result.accountMismatch||result.reloadRequired||result.suppressed))toast(result.error);
   }
   return result;
 }
@@ -414,17 +478,25 @@ async function refreshCloud(options={}){
     if(!r.ok)throw Error(d.error||'Neon session is unavailable.');
     const authenticated=!!d.authenticated&&!!d.databaseConfigured;
     const supported=d.sessionStampSupported===true;
-    const knownUser=!!d.user?.id&&state.cloud.authenticated&&state.cloud.user?.id===d.user?.id;
-    const sameUser=options.rebind?knownUser:(!!state.cloud.ready&&knownUser);
+    const explicitPull=!!options.pull;
+    const sessionUser=authenticated?(d.user?.id||''):'';
+    const ownerMatches=!!cloudSnapshotOwner&&!!sessionUser&&cloudSnapshotOwner===sessionUser;
+    const ownerSafe=!authenticated||explicitPull||ownerMatches;
+    const knownUser=!!sessionUser&&state.cloud.authenticated&&state.cloud.user?.id===sessionUser;
+    const recovering=!!cloudPendingSnapshot&&ownerMatches&&supported&&!!d.sessionStamp;
+    const rebind=(!!options.rebind&&ownerSafe)||recovering;
+    const sameUser=rebind?(knownUser&&ownerSafe):(!!state.cloud.ready&&knownUser&&ownerSafe);
     const ready=authenticated&&supported&&!!d.sessionStamp&&sameUser;
-    const paused=!supported||(options.rebind&&!ready);
-    const pauseMessage=paused?(!supported?'This VOX server does not support session-bound cloud saves. Update the server, then reload VOX. Your data is still saved in this browser.':(state.cloud.syncMessage||'Cloud saving is paused. Reload VOX data before saving again.')):'';
-    state.cloud={configured:!!d.databaseConfigured,authConfigured:!!d.authConfigured,authProjectConfigured:!!d.authProjectConfigured,authenticated,user:authenticated?d.user:null,ready,authCookiePresent:!!d.authCookiePresent,sessionDataCookiePresent:!!d.sessionDataCookiePresent,sessionStamp:authenticated?(d.sessionStamp||''):'',sessionStampSupported:supported,syncPaused:paused?true:(options.rebind?false:!!state.cloud.syncPaused),syncMessage:paused?pauseMessage:(options.rebind?'':state.cloud.syncMessage)};
+    const paused=!supported||(!explicitPull&&authenticated&&!ownerMatches)||(rebind&&!ready);
+    const pauseMessage=paused?(!supported?'This VOX server does not support session-bound cloud saves. Update the server, then reload VOX. Your data is still saved in this browser.':(!ownerMatches?'Cloud sign-in changed. Reload VOX data for this account before saving again.':(state.cloud.syncMessage||'Cloud saving is paused. Reload VOX data before saving again.'))):'';
+    state.cloud={configured:!!d.databaseConfigured,authConfigured:!!d.authConfigured,authProjectConfigured:!!d.authProjectConfigured,authenticated,user:authenticated?d.user:null,ready,authCookiePresent:!!d.authCookiePresent,sessionDataCookiePresent:!!d.sessionDataCookiePresent,sessionStamp:authenticated?(d.sessionStamp||''):'',sessionStampSupported:supported,syncPaused:paused?true:(rebind?false:!!state.cloud.syncPaused),syncMessage:paused?pauseMessage:(rebind?'':state.cloud.syncMessage)};
     noteCloudSession();
-    if(cloudActive()&&!options.rebind&&(options.pull||!sameUser))await pullCloudState(options.silent!==true);
-    updateCloudUi();return d;
+    if(cloudActive()&&!rebind&&!paused&&(options.pull||!sameUser))await pullCloudState(options.silent!==true);
+    updateCloudUi();
+    if(recovering)await replayPendingCloudSnapshot();
+    return d;
   }catch(e){
-    pauseCloudSync('Neon session is unavailable. Reload VOX data before saving again.');
+    pauseCloudSync('Neon session is unavailable. Reload VOX data before saving again.',{keepPending:true});
     throw Error('Neon status is unavailable. Check that the VOX server is running.');
   }
 }
@@ -433,8 +505,8 @@ async function authRequest(path,payload={}){const r=await fetch(`/api/auth/${pat
 async function submitAuth(path,payload,label){const msg=$('#authMessage');try{if(msg)msg.textContent='Working…';await authRequest(path,payload);$('#authPassword').value='';await refreshCloud({pull:true});if(msg)msg.textContent='';toast(`${label} complete. ${cloudActive()?'Neon cloud storage is active.':'Local mode remains active.'}`)}catch(e){if(msg)msg.textContent=e.message;toast(e.message)}}
 if($('#authSignIn'))$('#authSignIn').onclick=()=>submitAuth('sign-in/email',{email:$('#authEmail').value.trim(),password:$('#authPassword').value},'Sign in');
 if($('#authSignUp'))$('#authSignUp').onclick=()=>submitAuth('sign-up/email',{email:$('#authEmail').value.trim(),password:$('#authPassword').value,name:$('#authEmail').value.split('@')[0]},'Account created');
-if($('#authSignOut'))$('#authSignOut').onclick=async()=>{const msg=$('#authMessage'),button=$('#authSignOut');try{if(button)button.disabled=true;if(msg)msg.textContent='Clearing sign-in…';await authRequest('sign-out')}catch(e){if(msg)msg.textContent=e.message}finally{invalidateCloudQueue();state.cloud={...state.cloud,authenticated:false,user:null,ready:false,authCookiePresent:false,sessionDataCookiePresent:false,sessionStamp:'',syncPaused:false,syncMessage:''};persistLocal();updateCloudUi();if(button)button.disabled=false;if(msg)msg.textContent='Signed out locally. Any stale Neon Auth cookie was cleared.';toast('Signed out. Local data remains on this device.');refreshStatus().catch(()=>{})}};
-if($('#cloudUpload'))$('#cloudUpload').onclick=async()=>{if(!confirm("Replace this account's stored VOX data with the data on this device?"))return;invalidateCloudQueue();state.cloud.ready=true;if(cloudSyncSuppressed()){try{await refreshCloud({rebind:true,silent:true})}catch{}}await pushCloudState(true)};
+if($('#authSignOut'))$('#authSignOut').onclick=async()=>{const msg=$('#authMessage'),button=$('#authSignOut');try{if(button)button.disabled=true;if(msg)msg.textContent='Clearing sign-in…';await authRequest('sign-out')}catch(e){if(msg)msg.textContent=e.message}finally{invalidateCloudQueue();cloudSnapshotOwner='';cloudPendingSnapshot=null;state.cloud={...state.cloud,authenticated:false,user:null,ready:false,authCookiePresent:false,sessionDataCookiePresent:false,sessionStamp:'',syncPaused:false,syncMessage:''};persistLocal();updateCloudUi();if(button)button.disabled=false;if(msg)msg.textContent='Signed out locally. Any stale Neon Auth cookie was cleared.';toast('Signed out. Local data remains on this device.');refreshStatus().catch(()=>{})}};
+if($('#cloudUpload'))$('#cloudUpload').onclick=async()=>{if(!confirm("Replace this account's stored VOX data with the data on this device?"))return;noteCloudSession();const target=cloudUserId();if(!target||!cloudSessionBound()){toast('Cloud storage is not ready. Check Neon sign-in and try again.');return}if(cloudSnapshotOwner&&cloudSnapshotOwner!==target){const message='Cloud sign-in changed. Reload VOX data for this account before uploading.';pauseCloudSync(message);toast(message);return}cloudPendingSnapshot=null;invalidateCloudQueue();cloudSnapshotOwner=target;state.cloud.ready=true;if(cloudSyncSuppressed()){try{await refreshCloud({rebind:true,silent:true})}catch{}}await pushCloudState(true)};
 if($('#cloudReload'))$('#cloudReload').onclick=async()=>{if(!confirm('Replace this device data with your Neon cloud data?'))return;try{await pullCloudState(true)}catch(e){toast(e.message)}};
 
 async function refreshStatus(){
@@ -446,18 +518,24 @@ async function refreshStatus(){
     const d=await healthResponse.json(),session=await sessionResponse.json();
     const authenticated=!!session.authenticated&&!!session.databaseConfigured;
     const supported=session.sessionStampSupported===true;
-    const sameUser=!!state.cloud.ready&&state.cloud.authenticated&&state.cloud.user?.id===session.user?.id;
-    const paused=!supported||!!state.cloud.syncPaused;
-    const message=paused?(!supported?'This VOX server does not support session-bound cloud saves. Update the server, then reload VOX. Your data is still saved in this browser.':(state.cloud.syncMessage||'Cloud saving is paused. Reload VOX data before saving again.')):'';
-    state.cloud={configured:!!d.neonConfigured,authConfigured:!!d.neonAuthConfigured,authProjectConfigured:!!d.neonAuthProjectConfigured,authenticated,user:authenticated?session.user:null,ready:authenticated&&supported&&sameUser&&!paused,authCookiePresent:!!session.authCookiePresent,sessionDataCookiePresent:!!session.sessionDataCookiePresent,sessionStamp:authenticated?(session.sessionStamp||''):'',sessionStampSupported:supported,syncPaused:paused,syncMessage:message};
+    const sessionUser=authenticated?(session.user?.id||''):'';
+    const ownerMatches=!!cloudSnapshotOwner&&!!sessionUser&&cloudSnapshotOwner===sessionUser;
+    const knownUser=!!sessionUser&&state.cloud.authenticated&&state.cloud.user?.id===sessionUser;
+    const recovering=!!cloudPendingSnapshot&&authenticated&&supported&&ownerMatches&&!!session.sessionStamp;
+    const sameUser=recovering||(!!state.cloud.ready&&knownUser&&ownerMatches);
+    const ownerMismatch=authenticated&&!ownerMatches;
+    const paused=!supported||ownerMismatch||(!!state.cloud.syncPaused&&!recovering);
+    const message=paused?(!supported?'This VOX server does not support session-bound cloud saves. Update the server, then reload VOX. Your data is still saved in this browser.':(ownerMismatch?'Cloud sign-in changed. Reload VOX data for this account before saving again.':(state.cloud.syncMessage||'Cloud saving is paused. Reload VOX data before saving again.'))):'';
+    state.cloud={configured:!!d.neonConfigured,authConfigured:!!d.neonAuthConfigured,authProjectConfigured:!!d.neonAuthProjectConfigured,authenticated,user:authenticated?session.user:null,ready:authenticated&&supported&&!!session.sessionStamp&&sameUser&&!paused,authCookiePresent:!!session.authCookiePresent,sessionDataCookiePresent:!!session.sessionDataCookiePresent,sessionStamp:authenticated?(session.sessionStamp||''):'',sessionStampSupported:supported,syncPaused:paused,syncMessage:message};
     if(ai)ai.textContent=d.aiConfigured?'AI: configured on the server.':'AI: NOT configured. Add GROQ_API_KEY to the server .env. Typed tools still work.';
     if(neon)neon.textContent=!d.neonConfigured?'Storage: local mode. Add DATABASE_URL on the server for cloud sync.':cloudSyncSuppressed()?`Storage: ${cloudSuppressionMessage()}`:`Storage: ${session.authenticated?'Neon account sync is active.':'Neon database configured; sign in to enable per-account sync.'}`;
     if(account)account.textContent=!d.neonAuthConfigured?'Account: Neon sign-in is unavailable until the server auth settings are added.':d.neonAuthProjectConfigured===false?'Account: Neon Auth project config is missing for this branch. Re-enable Managed Better Auth in the Neon Console.':session.authenticated?`Account: signed in as ${session.user?.email||session.user?.name||'your Neon account'}.`:'Account: Neon sign-in is available; not signed in.';
     if(chip){chip.textContent=d.aiConfigured?'AI ready':'AI not configured';chip.classList.toggle('offline',!d.aiConfigured);chip.setAttribute('aria-label',d.aiConfigured?'AI is configured on the server':'AI is not configured on the server')}
     noteCloudSession();
     updateCloudUi();
+    if(recovering&&cloudReadyForSession())await replayPendingCloudSnapshot();
   }catch(e){
-    pauseCloudSync('Neon status is unavailable. Reload VOX data before saving again.');
+    pauseCloudSync('Neon status is unavailable. Reload VOX data before saving again.',{keepPending:true});
     if(ai)ai.textContent='AI: status unavailable. Check that the VOX server is running.';
     if(neon)neon.textContent='Storage: status unavailable.';
     if(account)account.textContent='Account: status unavailable.';

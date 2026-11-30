@@ -1,4 +1,4 @@
-const CACHE = "vox-access-v19";
+const CACHE = "vox-access-v20";
 const CORE = ["/", "/index.html", "/style.css", "/app.js", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", event => {

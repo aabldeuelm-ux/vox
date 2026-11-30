@@ -142,7 +142,7 @@ function groqErrorInfo(status, bodyText) {
   if (status === 429 || signature.includes("rate_limit") || signature.includes("quota")) {
     return aiFailure("rate_limit", "RATE_LIMITED");
   }
-  if (status === 404 || providerCode === "model_not_found" || providerCode === "model_decommissioned" || signature.includes("model_decommissioned") || signature.includes("does not exist") || signature.includes("do not have access")) {
+  if (status === 404 || providerCode === "model_not_found" || providerCode === "model_decommissioned" || providerCode === "model_permission_blocked_org" || providerCode === "model_permission_blocked_project" || signature.includes("model_decommissioned") || signature.includes("model_permission_blocked_org") || signature.includes("model_permission_blocked_project") || signature.includes("does not exist") || signature.includes("do not have access")) {
     return aiFailure("model", "MODEL_UNAVAILABLE");
   }
   if (status === 400 || signature.includes("invalid_request") || signature.includes("image_url") || signature.includes("unsupported")) {
@@ -617,6 +617,21 @@ function authSessionStamp(req) {
   return basis ? createHash("sha256").update(basis).digest("hex") : "";
 }
 
+function rejectUnboundCloudWrite(req, res, user) {
+  const expectedUserId = typeof req.body?.expectedUserId === "string" ? req.body.expectedUserId : "";
+  const expectedSession = typeof req.body?.expectedSession === "string" ? req.body.expectedSession : "";
+  const sessionStamp = authSessionStamp(req);
+  if (!UUID_RE.test(expectedUserId) || !expectedSession || !sessionStamp) {
+    res.status(409).json({ error: "This browser tab is out of date. Reload VOX to continue cloud saving. Your data is still saved in this browser.", code: "CLIENT_RELOAD_REQUIRED" });
+    return false;
+  }
+  if (expectedUserId !== user.id || expectedSession !== sessionStamp) {
+    res.status(409).json({ error: "Cloud save paused while VOX refreshes your sign-in. Reload VOX data if saving does not resume.", code: "SESSION_MISMATCH" });
+    return false;
+  }
+  return true;
+}
+
 function postgresUnavailable(res, error) {
   console.error("Neon storage error:", error.message);
   return res.status(503).json({ error: "Neon storage could not save your changes. Your data is still saved in this browser; try again shortly." });
@@ -666,15 +681,7 @@ app.get("/api/state", async (req, res) => {
 app.put("/api/state", async (req, res) => {
   const user = await requireNeonUser(req, res);
   if (!user) return;
-  const expectedUserId = typeof req.body?.expectedUserId === "string" ? req.body.expectedUserId : "";
-  const expectedSession = typeof req.body?.expectedSession === "string" ? req.body.expectedSession : "";
-  const sessionStamp = authSessionStamp(req);
-  if (!UUID_RE.test(expectedUserId) || !expectedSession || !sessionStamp) {
-    return res.status(409).json({ error: "This browser tab is out of date. Reload VOX to continue cloud saving. Your data is still saved in this browser.", code: "CLIENT_RELOAD_REQUIRED" });
-  }
-  if (expectedUserId !== user.id || expectedSession !== sessionStamp) {
-    return res.status(409).json({ error: "Cloud save paused while VOX refreshes your sign-in. Reload VOX data if saving does not resume.", code: "SESSION_MISMATCH" });
-  }
+  if (!rejectUnboundCloudWrite(req, res, user)) return;
   const snapshot = normalizeCloudSnapshot(req.body);
   try {
     const sql = database();
@@ -716,6 +723,7 @@ app.put("/api/state", async (req, res) => {
 app.delete("/api/state", async (req, res) => {
   const user = await requireNeonUser(req, res);
   if (!user) return;
+  if (!rejectUnboundCloudWrite(req, res, user)) return;
   try {
     const sql = database();
     await sql.transaction([
