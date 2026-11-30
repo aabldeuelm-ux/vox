@@ -321,6 +321,8 @@ $('#messageReviewCancel').onclick=()=>{pendingWhatsAppText='';$('#messageReview'
 $('#messageReviewOpen').onclick=()=>{if(!pendingWhatsAppText)return;window.open(`https://wa.me/?text=${encodeURIComponent(pendingWhatsAppText)}`,'_blank','noopener,noreferrer');$('#messageReview').classList.add('hidden');toast('WhatsApp draft opened. Check it and send it yourself.')};
 $('#readText').onclick=()=>{const t=$('#readerText').value.trim();if(t)speak(t);else toast('Paste some text first.')};$('#stopSpeech').onclick=()=>{if('speechSynthesis'in window)speechSynthesis.cancel();toast('Read-aloud stopped.')};
 function reminderResultLabel(result){return result.cloud&&result.local?'Neon and this device':result.cloud?'your Neon account only':'this browser only'}
+function reminderStateOrigin(){return {list:state.reminders,epoch:cloudSessionEpoch,user:cloudSessionUser,owner:cloudSnapshotOwner}}
+function reminderStateUnchanged(origin){return state.reminders===origin.list&&cloudSessionEpoch===origin.epoch&&cloudSessionUser===origin.user&&cloudSnapshotOwner===origin.owner}
 function saveReminders(options={}){
   const localSaved=safeWrite('vox.reminders',state.reminders,{notify:false});renderReminders();
   const status=$('#reminderSync');
@@ -339,7 +341,7 @@ function saveReminders(options={}){
     return {...result,ok,local:localSaved,cloud:cloudSaved,cloudError,error:ok?'':error};
   });
 }
-function renderReminders(){const render=target=>{const el=$(target);if(!el)return;if(!state.reminders.length){el.textContent='No reminders saved yet.';return}el.textContent='';[...state.reminders].sort((a,b)=>a.when.localeCompare(b.when)).forEach(r=>{const when=new Date(r.when);const row=document.createElement('div');row.className='reminder-item';const info=document.createElement('div');const b=document.createElement('b');b.textContent=r.title;const sm=document.createElement('small');sm.textContent=Number.isNaN(when.getTime())?r.when:when.toLocaleString();info.append(b,sm);const del=document.createElement('button');del.textContent='Remove';del.setAttribute('aria-label',`Remove reminder ${r.title}`);del.onclick=async()=>{const removed=r;state.reminders=state.reminders.filter(x=>x.id!==removed.id);const result=await saveReminders({sync:true});if(!result.ok&&!state.reminders.some(x=>x.id===removed.id)){state.reminders.push(removed);renderReminders()}toast(result.ok?`Reminder removed from ${reminderResultLabel(result)}.${result.cloudError?` ${result.cloudError}`:''}`:`Reminder was not removed. ${result.error}`)};row.append(info,del);el.append(row)})};render('#reminderList');render('#homeReminders')}
+function renderReminders(){const render=target=>{const el=$(target);if(!el)return;if(!state.reminders.length){el.textContent='No reminders saved yet.';return}el.textContent='';[...state.reminders].sort((a,b)=>a.when.localeCompare(b.when)).forEach(r=>{const when=new Date(r.when);const row=document.createElement('div');row.className='reminder-item';const info=document.createElement('div');const b=document.createElement('b');b.textContent=r.title;const sm=document.createElement('small');sm.textContent=Number.isNaN(when.getTime())?r.when:when.toLocaleString();info.append(b,sm);const del=document.createElement('button');del.textContent='Remove';del.setAttribute('aria-label',`Remove reminder ${r.title}`);del.onclick=async()=>{const removed=r;state.reminders=state.reminders.filter(x=>x.id!==removed.id);const origin=reminderStateOrigin();const result=await saveReminders({sync:true});if(!result.ok&&reminderStateUnchanged(origin)&&!state.reminders.some(x=>x.id===removed.id)){state.reminders.push(removed);renderReminders()}toast(result.ok?`Reminder removed from ${reminderResultLabel(result)}.${result.cloudError?` ${result.cloudError}`:''}`:`Reminder was not removed. ${result.error}`)};row.append(info,del);el.append(row)})};render('#reminderList');render('#homeReminders')}
 $('#remAdd').onclick=async()=>{
   const button=$('#remAdd'),title=$('#remTitle').value.trim(),when=$('#remWhen').value;
   if(button.disabled)return;
@@ -351,12 +353,15 @@ $('#remAdd').onclick=async()=>{
   button.disabled=true;button.setAttribute('aria-busy','true');
   try{
     state.reminders.push({id,title,when});
+    const origin=reminderStateOrigin();
     $('#remTitle').value='';$('#remWhen').value='';
     const result=await saveReminders({sync:true});
     if(!result.ok){
-      state.reminders=state.reminders.filter(r=>r.id!==id);renderReminders();
-      if(!$('#remTitle').value)$('#remTitle').value=title;
-      if(!$('#remWhen').value)$('#remWhen').value=when;
+      if(reminderStateUnchanged(origin)){
+        state.reminders=state.reminders.filter(r=>r.id!==id);renderReminders();
+        if(!$('#remTitle').value)$('#remTitle').value=title;
+        if(!$('#remWhen').value)$('#remWhen').value=when;
+      }
       toast(`Reminder was not saved. ${result.error}`);
       return;
     }
@@ -364,7 +369,7 @@ $('#remAdd').onclick=async()=>{
     speak('Reminder saved.');
   }finally{button.disabled=false;button.removeAttribute('aria-busy')}
 };
-$('#remClearAll').onclick=async()=>{if(!state.reminders.length){toast('There are no reminders to clear.');return}if(!confirm(cloudActive()?'Delete all reminders from this device and your Neon account?':'Delete all reminders saved in this browser?'))return;const removed=state.reminders.slice();state.reminders=[];const result=await saveReminders({sync:true});if(!result.ok){const present=new Set(state.reminders.map(x=>x.id));let restored=false;for(const item of removed){if(!present.has(item.id)){state.reminders.push(item);restored=true}}if(restored)renderReminders()}toast(result.ok?`All reminders were deleted from ${reminderResultLabel(result)}.${result.cloudError?` ${result.cloudError}`:''}`:`Reminders were not deleted. ${result.error}`)};
+$('#remClearAll').onclick=async()=>{if(!state.reminders.length){toast('There are no reminders to clear.');return}if(!confirm(cloudActive()?'Delete all reminders from this device and your Neon account?':'Delete all reminders saved in this browser?'))return;const removed=state.reminders.slice();state.reminders=[];const origin=reminderStateOrigin();const result=await saveReminders({sync:true});if(!result.ok&&reminderStateUnchanged(origin)){const present=new Set(state.reminders.map(x=>x.id));let restored=false;for(const item of removed){if(!present.has(item.id)){state.reminders.push(item);restored=true}}if(restored)renderReminders()}toast(result.ok?`All reminders were deleted from ${reminderResultLabel(result)}.${result.cloudError?` ${result.cloudError}`:''}`:`Reminders were not deleted. ${result.error}`)};
 $('#notifyEnable').onclick=async()=>{if(!('Notification'in window)){toast('Browser notifications are not supported here. Voice alerts still work while the page is open.');return}try{const p=await Notification.requestPermission();toast(p==='granted'?'Browser notifications enabled while the app is open.':'Notification permission was not granted. Voice alerts still work while the page is open.')}catch{toast('Notification permission could not be requested.')}};
 renderReminders();
 setInterval(()=>{const now=Date.now();let changed=false;state.reminders.filter(r=>!r.notified&&Number.isFinite(new Date(r.when).getTime())&&new Date(r.when).getTime()<=now).forEach(r=>{r.notified=true;changed=true;speak(`Reminder: ${r.title}`);if('Notification'in window&&Notification.permission==='granted')new Notification('VOX reminder',{body:r.title})});if(changed){safeWrite('vox.reminders',state.reminders);scheduleCloudSync()}},15000);
