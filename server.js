@@ -1202,4 +1202,8 @@ app.use(express.static(path.join(__dirname, "public"), {
 }));
 app.get("*", (_req, res) => res.sendFile(path.join(__dirname, "public", "index.html")));
 
-app.listen(PORT, () => console.log(`VOX Access running on http://localhost:${PORT}`));
+export default app;
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  app.listen(PORT, () => console.log(`VOX Access running on http://localhost:${PORT}`));
+}

@@ -43,6 +43,28 @@ If sign-in returns **“Project config not found”**, the `NEON_AUTH_BASE_URL` 
 
 **Keep the Groq key in `.env` on the server only. Never put it in `public/`, frontend JavaScript, a Git commit, or a screenshot.** Do not send the key in chat. If it has ever been exposed, rotate it in the Groq console.
 
+## Vercel deployment
+
+`vercel.json` declares the Express framework. Vercel detects `server.js`, runs the Express app as one Node.js function, and serves files from `public/**` through Vercel's CDN. Vercel ignores `express.static()`, so do not rely on it in production; the local server still uses it for `npm start`.
+
+Set these as Vercel Project Environment Variables (names only; keep values in Vercel's secret store, never in Git):
+
+- `PORT`
+- `NODE_ENV`
+- `GROQ_API_KEY`
+- `GROQ_CHAT_MODEL`
+- `GROQ_VISION_MODEL`
+- `GROQ_STT_MODEL`
+- `DATABASE_URL`
+- `NEON_AUTH_BASE_URL`
+- `NEON_AUTH_COOKIE_SECRET`
+
+`.env` remains local-only and ignored by Git. Configure Neon Auth callback/redirect origins for the deployed HTTPS domain.
+
+### Request-body size
+
+VOX currently accepts image/PDF requests up to 8 MB and JSON/audio requests up to 12 MB. Vercel Functions accept request bodies up to 4.5 MB by default, so the existing limits need the Node.js 20 MiB request-body beta to work unchanged. That beta requires fluid compute, Performance (4 GB) function memory (Pro/Enterprise), and `VERCEL_SUPPORT_LARGE_REQUEST_BODY` set to `1` for the target environments before redeploying. This repository does not enable that flag or alter those limits.
+
 ## Environment
 
 ```env
