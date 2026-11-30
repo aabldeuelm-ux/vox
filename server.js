@@ -196,6 +196,11 @@ async function groqChatCompletion({ model, messages, responseFormat = true, temp
     error.groq = jsonSyntaxError ? aiFailure("response_format", "INVALID_JSON") : aiFailure("network", "NETWORK_ERROR");
     throw error;
   }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload) || !Array.isArray(payload.choices)) {
+    const error = new Error("AI provider returned an invalid response envelope");
+    error.groq = aiFailure("response_format", "INVALID_JSON");
+    throw error;
+  }
   const content = payload.choices?.[0]?.message?.content;
   if (!content) {
     const error = new Error("AI provider returned an empty response");
@@ -648,6 +653,7 @@ const CLEAR_MARKER_GUARD_SQL = `(
   OR COALESCE((SELECT s.prefs->'__voxClear'->>'at' FROM public.vox_settings s WHERE s.user_id = $1::uuid), '') = ''
   OR (SELECT (s.prefs->'__voxClear'->>'at')::timestamptz FROM public.vox_settings s WHERE s.user_id = $1::uuid) <= $2::timestamptz
 )`;
+const CLEAR_PENDING_STALE_SECONDS = 300;
 
 async function neonTransaction(callback) {
   const client = new Client({ connectionString: process.env.DATABASE_URL });
@@ -741,11 +747,20 @@ app.put("/api/state", async (req, res) => {
     const guard = CLEAR_MARKER_GUARD_SQL;
     const result = await neonTransaction(async client => {
       const [guardRows] = (await client.query(
-        `SELECT prefs->'__voxClear'->>'pending' AS pending
+        `SELECT prefs->'__voxClear'->>'pending' AS pending,
+                COALESCE((prefs->'__voxClear'->>'at')::timestamptz < now() - ($2::int * interval '1 second'), true) AS stale_pending
            FROM public.vox_settings WHERE user_id = $1::uuid FOR UPDATE`,
-        [user.id]
+        [user.id, CLEAR_PENDING_STALE_SECONDS]
       )).rows;
-      if (guardRows?.pending) return { clearPending: true };
+      if (guardRows?.pending && !guardRows.stale_pending) return { clearPending: true };
+      if (guardRows?.pending && guardRows.stale_pending) {
+        await client.query(
+          `UPDATE public.vox_settings
+              SET prefs = jsonb_set(prefs, '{__voxClear}', (prefs->'__voxClear') - 'pending'), updated_at = now()
+            WHERE user_id = $1::uuid AND prefs->'__voxClear'->>'pending' = $2::text`,
+          [user.id, guardRows.pending]
+        );
+      }
       await client.query(
         `INSERT INTO public.vox_settings (user_id, prefs)
          VALUES ($1::uuid, '{}'::jsonb)
@@ -827,22 +842,28 @@ app.delete("/api/state", async (req, res) => {
                   'pending', ${clearId}::text
                 )
               ), updated_at = now()`;
-    await neonTransaction(async client => {
-      await client.query(
+    const finalization = await neonTransaction(async client => {
+      const markerResult = await client.query(
         `UPDATE public.vox_settings
          SET prefs = jsonb_build_object('__voxClear', jsonb_build_object('at', greatest(clock_timestamp(), (prefs->'__voxClear'->>'at')::timestamptz)::text)), updated_at = now()
-         WHERE user_id = $1::uuid AND prefs->'__voxClear'->>'pending' = $2::text`,
+         WHERE user_id = $1::uuid AND prefs->'__voxClear'->>'pending' = $2::text
+         RETURNING user_id`,
         [user.id, clearId]
       );
+      if (!markerResult.rowCount) return { superseded: true };
       await client.query(`DELETE FROM public.vox_profiles WHERE user_id = $1::uuid`, [user.id]);
       await client.query(`DELETE FROM public.vox_reminders WHERE user_id = $1::uuid`, [user.id]);
       await client.query(`DELETE FROM public.vox_contacts WHERE user_id = $1::uuid`, [user.id]);
       await client.query(`DELETE FROM public.vox_conversations WHERE user_id = $1::uuid`, [user.id]);
+      return { finalized: true };
     });
+    if (finalization?.superseded) {
+      return res.status(409).json({ error: "A newer cloud clear superseded this request. No cloud data was deleted by this request.", code: "CLEAR_SUPERSEDED" });
+    }
     return res.json({ ok: true, storage: "neon" });
   } catch (error) {
     if (sql) {
-      for (let attempt = 0; attempt < 2; attempt += 1) {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
           await sql`UPDATE public.vox_settings
                     SET prefs = jsonb_set(prefs, '{__voxClear}', (prefs->'__voxClear') - 'pending'), updated_at = now()
@@ -850,7 +871,8 @@ app.delete("/api/state", async (req, res) => {
                     RETURNING user_id`;
           break;
         } catch (cleanupError) {
-          if (attempt === 1) console.error("Neon clear-marker cleanup failed:", cleanupError.message);
+          if (attempt === 2) console.error("Neon clear-marker cleanup failed:", cleanupError.message);
+          else await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
         }
       }
     }

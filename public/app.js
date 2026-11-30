@@ -394,6 +394,7 @@ $('#clearAllLocal').onclick=async()=>{
         const d=await r.json().catch(()=>({}));
         if(r.ok)cloudDeleted=true;
         else if(d.code==='CLIENT_RELOAD_REQUIRED')cloudError='This browser tab is out of date. Reload VOX to continue cloud deletion.';
+        else if(d.code==='CLEAR_SUPERSEDED')cloudError='A newer cloud clear replaced this request. No cloud data was deleted by this request.';
         else if(d.code==='SESSION_MISMATCH')cloudError='Cloud sign-in changed. Reload VOX data for this account before deleting cloud data.';
         else cloudError=d.error||'Neon data could not be deleted.';
       }catch{cloudError='Neon data could not be deleted.'}
