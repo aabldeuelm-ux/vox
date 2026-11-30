@@ -562,7 +562,7 @@ function normalizeCloudSnapshot(body) {
     return {
       id: UUID_RE.test(String(item.id || "")) ? String(item.id) : randomUUID(),
       title,
-      dueAt: date.toISOString(),
+      due_at: date.toISOString(),
       notified: Boolean(item.notified)
     };
   }).filter(Boolean);
@@ -610,7 +610,7 @@ async function requireNeonUser(req, res) {
 
 function postgresUnavailable(res, error) {
   console.error("Neon storage error:", error.message);
-  return res.status(503).json({ error: "Neon storage is not ready. Apply the migration in neon/migrations/0001_vox_core.sql and try again." });
+  return res.status(503).json({ error: "Neon storage could not save your changes. Your data is still saved in this browser; try again shortly." });
 }
 
 app.get("/api/state", async (req, res) => {

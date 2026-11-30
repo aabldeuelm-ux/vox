@@ -10,12 +10,12 @@ const savedReminders=cleanRecords(safeRead('vox.reminders',[]),['id','title','wh
 const savedContacts=cleanRecords(safeRead('vox.contacts',[]),['id','name','phone']);
 const savedHistories=safeRead('vox.history',{});
 const state={page:'home',docImage:null,docPdf:null,docContext:null,visionImage:null,healthImage:null,stream:null,recorder:null,chunks:[],histories:savedHistories&&typeof savedHistories==='object'&&!Array.isArray(savedHistories)?savedHistories:{},speechRate:.95,reminders:savedReminders,contacts:savedContacts,prefs:safeRead('vox.prefs',{}),chatLast:'',chatBusy:{},chatControllers:{},historyGenerations:{},lastReplies:{},cloud:{configured:false,authConfigured:false,authProjectConfigured:false,authenticated:false,user:null,ready:false,authCookiePresent:false,sessionDataCookiePresent:false}};
-let cloudSyncTimer=null,cloudBusy=false;
+let cloudSyncTimer=null,cloudBusy=false,cloudSyncPromise=Promise.resolve();
 function cloudActive(){return !!(state.cloud.authenticated&&state.cloud.configured)}
 function toIsoWhen(value){const d=new Date(value);return Number.isNaN(d.getTime())?String(value||''):d.toISOString()}
 function toLocalInput(value){const d=new Date(value);if(Number.isNaN(d.getTime()))return '';return new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16)}
 function persistLocal(){safeWrite('vox.reminders',state.reminders);safeWrite('vox.contacts',state.contacts);safeWrite('vox.history',state.histories);safeWrite('vox.prefs',state.prefs)}
-function scheduleCloudSync(){if(!cloudActive()||!state.cloud.ready)return;clearTimeout(cloudSyncTimer);cloudSyncTimer=setTimeout(()=>pushCloudState(false),900)}
+function scheduleCloudSync(){if(!cloudActive()||!state.cloud.ready)return;clearTimeout(cloudSyncTimer);cloudSyncTimer=setTimeout(()=>pushCloudState(false).then(result=>{if(!result.ok)toast(result.error)}),900)}
 function snapshotForCloud(){return {profile:{profile:state.prefs.profile||'standard',displayName:''},settings:{...state.prefs,theme:document.body.classList.contains('light')?'light':'dark'},reminders:state.reminders.map(r=>({id:r.id,title:r.title,when:toIsoWhen(r.when),notified:!!r.notified})),contacts:state.contacts.map(c=>({id:c.id,name:c.name,phone:c.phone})),histories:state.histories}}
 const titles={home:['YOUR PERSONAL ACCESS SPACE','More independence, one conversation at a time.'],general:['GENERAL ASSISTANT','Ask anything, at your pace.'],farm:['FARM ASSISTANT','Practical farm questions, in plain language.'],access:['ACCESS WORKSPACE','Find the right VOX tool.'],fix:['FIX ASSISTANT','Troubleshoot safely, step by step.'],voice:['VOICE SPACE','A conversation, at your pace.'],documents:['DOCUMENT INTELLIGENCE','Make the fine print make sense.'],vision:['VISION STUDIO','Let me describe what you see.'],health:['HEALTH SPACE','Read health information more clearly.'],digital:['DIGITAL COMPANION','Everyday tasks, made easier.'],reminders:['PERSONAL REMINDERS','Keep important things in mind.'],contacts:['TRUSTED CONTACTS','People you choose, on your terms.'],settings:['ACCESSIBILITY & PREFERENCES','Make VOX work your way.']};
 function toast(t){const el=$('#toast');el.textContent=t;el.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>el.classList.remove('show'),3200)}
@@ -242,10 +242,38 @@ $('#messageWhatsApp').onclick=()=>{const t=$('#messageText').value.trim();if(!t)
 $('#messageReviewCancel').onclick=()=>{pendingWhatsAppText='';$('#messageReview').classList.add('hidden');toast('No WhatsApp draft was opened.')};
 $('#messageReviewOpen').onclick=()=>{if(!pendingWhatsAppText)return;window.open(`https://wa.me/?text=${encodeURIComponent(pendingWhatsAppText)}`,'_blank','noopener,noreferrer');$('#messageReview').classList.add('hidden');toast('WhatsApp draft opened. Check it and send it yourself.')};
 $('#readText').onclick=()=>{const t=$('#readerText').value.trim();if(t)speak(t);else toast('Paste some text first.')};$('#stopSpeech').onclick=()=>{if('speechSynthesis'in window)speechSynthesis.cancel();toast('Read-aloud stopped.')};
-function saveReminders(){safeWrite('vox.reminders',state.reminders);renderReminders();scheduleCloudSync()}
-function renderReminders(){const render=target=>{const el=$(target);if(!el)return;if(!state.reminders.length){el.textContent='No reminders saved yet.';return}el.textContent='';[...state.reminders].sort((a,b)=>a.when.localeCompare(b.when)).forEach(r=>{const when=new Date(r.when);const row=document.createElement('div');row.className='reminder-item';const info=document.createElement('div');const b=document.createElement('b');b.textContent=r.title;const sm=document.createElement('small');sm.textContent=Number.isNaN(when.getTime())?r.when:when.toLocaleString();info.append(b,sm);const del=document.createElement('button');del.textContent='Remove';del.setAttribute('aria-label',`Remove reminder ${r.title}`);del.onclick=()=>{state.reminders=state.reminders.filter(x=>x.id!==r.id);saveReminders();toast('Reminder removed.')};row.append(info,del);el.append(row)})};render('#reminderList');render('#homeReminders')}
-$('#remAdd').onclick=()=>{const title=$('#remTitle').value.trim(),when=$('#remWhen').value;if(!title||!when){toast('Enter a reminder and time.');return}const time=new Date(when);if(Number.isNaN(time.getTime())||time<new Date()){toast('Choose a valid future time.');return}state.reminders.push({id:crypto.randomUUID(),title,when});saveReminders();$('#remTitle').value='';$('#remWhen').value='';toast(`Reminder saved ${cloudActive()?'to your Neon account and this device':'in this browser'}. Alerts only work while the app is open.`);speak('Reminder saved.')};
-$('#remClearAll').onclick=()=>{if(!state.reminders.length){toast('There are no reminders to clear.');return}if(!confirm(cloudActive()?'Delete all reminders from this device and your Neon account?':'Delete all reminders saved in this browser?'))return;state.reminders=[];saveReminders();toast(cloudActive()?'All reminders were deleted from your Neon account and this device.':'All reminders were deleted from this browser.')};
+function saveReminders(options={}){
+  safeWrite('vox.reminders',state.reminders);renderReminders();
+  const status=$('#reminderSync');
+  if(!options.sync){scheduleCloudSync();return Promise.resolve({ok:true,local:true})}
+  if(status){status.textContent=cloudActive()?'Saving to Neon…':'Saved in this browser only.';status.dataset.state=cloudActive()?'loading':'idle'}
+  return pushCloudState(false).then(result=>{
+    if(status){status.textContent=result.ok?(result.local?'Saved in this browser only.':'Saved to Neon and this device.'):result.error;status.dataset.state=result.ok?'success':'error'}
+    return result;
+  });
+}
+function renderReminders(){const render=target=>{const el=$(target);if(!el)return;if(!state.reminders.length){el.textContent='No reminders saved yet.';return}el.textContent='';[...state.reminders].sort((a,b)=>a.when.localeCompare(b.when)).forEach(r=>{const when=new Date(r.when);const row=document.createElement('div');row.className='reminder-item';const info=document.createElement('div');const b=document.createElement('b');b.textContent=r.title;const sm=document.createElement('small');sm.textContent=Number.isNaN(when.getTime())?r.when:when.toLocaleString();info.append(b,sm);const del=document.createElement('button');del.textContent='Remove';del.setAttribute('aria-label',`Remove reminder ${r.title}`);del.onclick=async()=>{const wantedCloud=cloudActive();state.reminders=state.reminders.filter(x=>x.id!==r.id);const result=await saveReminders({sync:true});toast(result.ok?(wantedCloud?'Reminder removed from Neon and this device.':'Reminder removed from this browser.'):`Reminder removed in this browser only. ${result.error}`)};row.append(info,del);el.append(row)})};render('#reminderList');render('#homeReminders')}
+$('#remAdd').onclick=async()=>{
+  const button=$('#remAdd'),title=$('#remTitle').value.trim(),when=$('#remWhen').value;
+  if(button.disabled)return;
+  if(!title||!when){toast('Enter a reminder and time.');return}
+  const time=new Date(when);
+  if(Number.isNaN(time.getTime())||time<new Date()){toast('Choose a valid future time.');return}
+  const wantedCloud=cloudActive();
+  button.disabled=true;button.setAttribute('aria-busy','true');
+  try{
+    state.reminders.push({id:crypto.randomUUID(),title,when});
+    const result=await saveReminders({sync:true});
+    $('#remTitle').value='';$('#remWhen').value='';
+    if(result.ok){
+      toast(`${wantedCloud?'Reminder saved to Neon and this device.':'Reminder saved in this browser.'} Alerts only work while the app is open.`);
+      speak('Reminder saved.');
+    }else{
+      toast(`Reminder saved in this browser only. ${result.error}`);
+    }
+  }finally{button.disabled=false;button.removeAttribute('aria-busy')}
+};
+$('#remClearAll').onclick=async()=>{if(!state.reminders.length){toast('There are no reminders to clear.');return}const wantedCloud=cloudActive();if(!confirm(wantedCloud?'Delete all reminders from this device and your Neon account?':'Delete all reminders saved in this browser?'))return;state.reminders=[];const result=await saveReminders({sync:true});toast(result.ok?(wantedCloud?'All reminders were deleted from Neon and this device.':'All reminders were deleted from this browser.'):`Reminders were cleared in this browser only. ${result.error}`)};
 $('#notifyEnable').onclick=async()=>{if(!('Notification'in window)){toast('Browser notifications are not supported here. Voice alerts still work while the page is open.');return}try{const p=await Notification.requestPermission();toast(p==='granted'?'Browser notifications enabled while the app is open.':'Notification permission was not granted. Voice alerts still work while the page is open.')}catch{toast('Notification permission could not be requested.')}};
 renderReminders();
 setInterval(()=>{const now=Date.now();state.reminders.filter(r=>!r.notified&&Number.isFinite(new Date(r.when).getTime())&&new Date(r.when).getTime()<=now).forEach(r=>{r.notified=true;speak(`Reminder: ${r.title}`);if('Notification'in window&&Notification.permission==='granted')new Notification('VOX reminder',{body:r.title})});safeWrite('vox.reminders',state.reminders);scheduleCloudSync()},15000);
@@ -261,7 +289,32 @@ $('#clearAllLocal').onclick=async()=>{const cloud=cloudActive();if(!confirm(clou
 function updateCloudUi(){const active=cloudActive(),stale=!!(!active&&(state.cloud.authCookiePresent||state.cloud.sessionDataCookiePresent)),chip=$('#storageChip'),el=$('#cloudState'),signIn=$('#authSignIn'),signUp=$('#authSignUp'),signOut=$('#authSignOut'),upload=$('#cloudUpload'),reload=$('#cloudReload');if(chip){chip.textContent=active?'Storage: Neon account':'Storage: local only';chip.classList.toggle('offline',!active)}if(el){if(active)el.textContent=`Neon cloud storage is active for ${state.cloud.user?.email||state.cloud.user?.name||'your account'}. Changes sync automatically.`;else if(stale)el.textContent='A stale Neon sign-in cookie is present in this browser. Local storage is active; choose “Clear stale sign-in” to remove it.';else if(state.cloud.authConfigured&&state.cloud.authProjectConfigured===false)el.textContent='Neon Auth has no project configuration for this database branch. Re-enable Managed Better Auth in the Neon Console, then copy the current Auth URL and restart VOX. Local storage is active.';else if(state.cloud.configured&&!state.cloud.authConfigured)el.textContent='DATABASE_URL is configured, but Neon sign-in is not. Local mode is active; add NEON_AUTH_BASE_URL and NEON_AUTH_COOKIE_SECRET to enable sync.';else if(!state.cloud.configured)el.textContent='Local storage is active. Add DATABASE_URL and Neon Auth settings on the server to enable per-account sync.';else el.textContent='Neon is configured but not signed in. Local mode is active.'}if(signIn)signIn.classList.toggle('hidden',active);if(signUp)signUp.classList.toggle('hidden',active);if(signOut){signOut.classList.toggle('hidden',!(active||stale));signOut.textContent=stale?'Clear stale sign-in':'Sign out'}if(upload)upload.classList.toggle('hidden',!active);if(reload)reload.classList.toggle('hidden',!active)}
 function applyCloudState(cloudState){const src=cloudState&&typeof cloudState==='object'?cloudState:{};const prefs=src.settings&&typeof src.settings==='object'?{...src.settings}:{};const theme=prefs.theme==='light'?'light':'dark';delete prefs.theme;state.prefs=prefs;if(src.profile?.profile&&!state.prefs.profile)state.prefs.profile=src.profile.profile;localStorage.setItem('vox.theme',theme);document.body.classList.toggle('light',theme==='light');state.reminders=cleanRecords((Array.isArray(src.reminders)?src.reminders:[]).map(r=>({...r,when:toLocalInput(r.when)})),['id','title','when']).slice(0,200);state.contacts=cleanRecords(Array.isArray(src.contacts)?src.contacts:[],['id','name','phone']).slice(0,200);const histories={},seen=new Set();Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{const ws=cfg.historyKey||key;if(seen.has(ws))return;seen.add(ws);histories[ws]=cleanRecords(Array.isArray(src.histories?.[ws])?src.histories[ws]:[],['role','content']).slice(-60).map(m=>({role:m.role,content:m.content}))});allHistoryKeys().forEach(invalidateHistory);state.histories=histories;persistLocal();applyPrefs();renderReminders();renderContacts();Object.keys(CHAT_CONFIG).forEach(renderHistory);updateCloudUi()}
 async function pullCloudState(notify=true){const r=await fetch('/api/state',{cache:'no-store'});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Neon data could not be loaded.');state.cloud.ready=true;applyCloudState(d.state);if(notify)toast('Neon cloud data loaded on this device.')}
-async function pushCloudState(notify=true){if(!cloudActive()||!state.cloud.ready)return;if(cloudBusy){scheduleCloudSync();return}cloudBusy=true;try{const r=await fetch('/api/state',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(snapshotForCloud())});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Neon data could not be saved.');if(notify)toast('VOX data saved to your Neon account.')}catch(e){toast(e.message)}finally{cloudBusy=false}}
+async function pushCloudState(notify=true){
+  if(!cloudActive()){
+    const result={ok:true,local:true};
+    if(notify)toast('VOX data saved in this browser.');
+    return result;
+  }
+  if(!state.cloud.ready){
+    const result={ok:false,error:'Neon storage is not ready yet. Your changes are saved in this browser.'};
+    if(notify)toast(result.error);
+    return result;
+  }
+  if(cloudBusy)await cloudSyncPromise.catch(()=>{});
+  cloudBusy=true;
+  cloudSyncPromise=(async()=>{
+    try{
+      const r=await fetch('/api/state',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(snapshotForCloud())});
+      const d=await r.json().catch(()=>({}));
+      if(!r.ok)throw Error(d.error||'Neon data could not be saved.');
+      return {ok:true,storage:d.storage||'neon'};
+    }catch(e){return {ok:false,error:e.message}}
+    finally{cloudBusy=false}
+  })();
+  const result=await cloudSyncPromise;
+  if(notify)toast(result.ok?'VOX data saved to your Neon account.':result.error);
+  return result;
+}
 async function refreshCloud(options={}){try{const r=await fetch('/api/session',{cache:'no-store'}),d=await r.json();const sameUser=state.cloud.ready&&state.cloud.authenticated&&state.cloud.user?.id===d.user?.id;state.cloud={configured:!!d.databaseConfigured,authConfigured:!!d.authConfigured,authProjectConfigured:!!d.authProjectConfigured,authenticated:!!d.authenticated&&!!d.databaseConfigured,user:d.authenticated?d.user:null,ready:sameUser,authCookiePresent:!!d.authCookiePresent,sessionDataCookiePresent:!!d.sessionDataCookiePresent};if(cloudActive()&&(options.pull||!sameUser))await pullCloudState(options.silent!==true);updateCloudUi();return d}catch{state.cloud.ready=false;updateCloudUi();throw Error('Neon status is unavailable. Check that the VOX server is running.')}}
 function authErrorMessage(data,status){return data?.error?.message||data?.message||(typeof data?.error==='string'?data.error:`Sign-in request failed (${status}).`)}
 async function authRequest(path,payload={}){const r=await fetch(`/api/auth/${path}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});const data=await r.json().catch(()=>({}));if(!r.ok)throw Error(authErrorMessage(data,r.status));return data}

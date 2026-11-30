@@ -8,6 +8,10 @@
 .general-page .form-status[data-state=loading]{color:var(--cyan)}
 .general-page .form-status[data-state=success]{color:var(--green)}
 .general-page .form-status[data-state=error]{color:var(--orange)}
+#reminderSync{min-height:18px;margin:8px 0 0;font-weight:700}
+#reminderSync[data-state=loading]{color:var(--cyan)}
+#reminderSync[data-state=success]{color:var(--green)}
+#reminderSync[data-state=error]{color:var(--orange)}
 .general-page .general-actions{margin-top:0;gap:8px}
 .general-page .general-actions .btn{min-height:44px}
 .general-page .chat-log{height:min(56vh,520px);min-height:320px;padding:14px;background:#10112866;border:1px solid var(--line);border-radius:14px;scroll-behavior:smooth}
