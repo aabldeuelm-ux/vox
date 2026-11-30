@@ -6,7 +6,7 @@ import pdfParse from "pdf-parse/lib/pdf-parse.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { neon } from "@neondatabase/serverless";
 import {
   createAuthServer,
@@ -519,7 +519,8 @@ app.get("/api/session", async (req, res) => {
     user: authenticated ? user : null,
     storage: authenticated ? "neon" : "local",
     authCookiePresent: cookieHeader.includes(NEON_AUTH_SESSION_COOKIE_NAME),
-    sessionDataCookiePresent: cookieHeader.includes(NEON_AUTH_SESSION_DATA_COOKIE_NAME)
+    sessionDataCookiePresent: cookieHeader.includes(NEON_AUTH_SESSION_DATA_COOKIE_NAME),
+    sessionStamp: authenticated ? authSessionStamp(req) : ""
   });
 });
 
@@ -608,6 +609,13 @@ async function requireNeonUser(req, res) {
   return user;
 }
 
+function authSessionStamp(req) {
+  const cookies = String(extractNeonAuthCookies(req.headers.cookie || ""));
+  const sessionCookie = cookies.split(";").map(part => part.trim()).find(part => part.startsWith(`${NEON_AUTH_SESSION_COOKIE_NAME}=`));
+  const basis = sessionCookie ? sessionCookie.slice(NEON_AUTH_SESSION_COOKIE_NAME.length + 1) : cookies;
+  return basis ? createHash("sha256").update(basis).digest("hex") : "";
+}
+
 function postgresUnavailable(res, error) {
   console.error("Neon storage error:", error.message);
   return res.status(503).json({ error: "Neon storage could not save your changes. Your data is still saved in this browser; try again shortly." });
@@ -656,6 +664,12 @@ app.get("/api/state", async (req, res) => {
 app.put("/api/state", async (req, res) => {
   const user = await requireNeonUser(req, res);
   if (!user) return;
+  const expectedUserId = typeof req.body?.expectedUserId === "string" ? req.body.expectedUserId : "";
+  const expectedSession = typeof req.body?.expectedSession === "string" ? req.body.expectedSession : "";
+  const sessionStamp = authSessionStamp(req);
+  if (!UUID_RE.test(expectedUserId) || expectedUserId !== user.id || !expectedSession || !sessionStamp || expectedSession !== sessionStamp) {
+    return res.status(409).json({ error: "Cloud save skipped because the account or sign-in changed. Reload VOX data before saving.", code: "SESSION_MISMATCH" });
+  }
   const snapshot = normalizeCloudSnapshot(req.body);
   try {
     const sql = database();
