@@ -6,8 +6,8 @@ import pdfParse from "pdf-parse/lib/pdf-parse.js";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
-import { neon } from "@neondatabase/serverless";
+import { createHash, randomUUID } from "node:crypto";
+import { Client, neon } from "@neondatabase/serverless";
 import {
   createAuthServer,
   extractNeonAuthCookies,
@@ -40,6 +40,40 @@ const PLACEHOLDER_VALUES = new Set([
 const MISSING_GROQ = "AI features need server-side configuration. Add GROQ_API_KEY to the server environment; typed tools and local storage remain available.";
 const MISSING_DATABASE = "Neon storage needs server-side configuration. Add DATABASE_URL to the server environment; local storage remains available.";
 const MISSING_AUTH = "Neon sign-in needs server-side configuration. Add NEON_AUTH_BASE_URL and NEON_AUTH_COOKIE_SECRET to the server environment.";
+const GROQ_CHAT_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions";
+const GROQ_MODELS_ENDPOINT = "https://api.groq.com/openai/v1/models";
+const DEFAULT_GROQ_CHAT_MODEL = "openai/gpt-oss-20b";
+const DEFAULT_GROQ_VISION_MODEL = "qwen/qwen3.8-27b";
+const DEFAULT_GROQ_STT_MODEL = "whisper-large-v3-turbo";
+const MODELS_CACHE_MS = 10 * 60_000;
+const MODELS_TIMEOUT_MS = 3_000;
+const MODELS_BACKOFF_BASE_MS = 30_000;
+const MODELS_BACKOFF_MAX_MS = 5 * 60_000;
+let groqModelsCache = { at: 0, ids: new Set() };
+let groqModelsFailure = { attempts: 0, until: 0 };
+let groqModelsRefresh = null;
+
+const AI_ERROR_META = Object.freeze({
+  AUTHENTICATION_FAILED: { category: "authentication", status: 502, message: "AI provider authentication failed. Check the server-side GROQ_API_KEY." },
+  RATE_LIMITED: { category: "rate_limit", status: 429, message: "VOX has reached the AI usage limit. Try again later." },
+  MODEL_UNAVAILABLE: { category: "model", status: 502, message: "The configured AI model is unavailable." },
+  REQUEST_REJECTED: { category: "request_format", status: 502, message: "The AI provider rejected the request format." },
+  PROVIDER_UNAVAILABLE: { category: "provider", status: 502, message: "The AI provider is temporarily unavailable." },
+  AI_PROVIDER_ERROR: { category: "provider", status: 502, message: "AI provider request failed." },
+  NETWORK_ERROR: { category: "network", status: 502, message: "VOX could not reach the AI provider. Check server network access." },
+  EMPTY_RESPONSE: { category: "provider", status: 502, message: "AI provider returned an empty response." },
+  INVALID_JSON: { category: "response_format", status: 502, message: "AI provider returned an invalid response format." }
+});
+const ALLOWED_AI_ERROR_CODES = new Set(Object.keys(AI_ERROR_META));
+const AI_ERROR_DEFAULTS = Object.freeze({
+  authentication: "AUTHENTICATION_FAILED",
+  rate_limit: "RATE_LIMITED",
+  model: "MODEL_UNAVAILABLE",
+  request_format: "REQUEST_REJECTED",
+  provider: "AI_PROVIDER_ERROR",
+  network: "NETWORK_ERROR",
+  response_format: "INVALID_JSON"
+});
 
 function isConfigured(value) {
   return typeof value === "string" && Boolean(value.trim()) && !PLACEHOLDER_VALUES.has(value.trim().toLowerCase());
@@ -47,6 +81,160 @@ function isConfigured(value) {
 function groqReady() { return isConfigured(process.env.GROQ_API_KEY); }
 function neonReady() { return isConfigured(process.env.DATABASE_URL); }
 function neonAuthReady() { return isConfigured(process.env.NEON_AUTH_BASE_URL) && isConfigured(process.env.NEON_AUTH_COOKIE_SECRET); }
+
+function configuredModel(value, fallback) {
+  return isConfigured(value) ? String(value).trim() : fallback;
+}
+
+async function refreshGroqModels() {
+  try {
+    const response = await fetch(GROQ_MODELS_ENDPOINT, {
+      headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}` },
+      signal: AbortSignal.timeout(MODELS_TIMEOUT_MS)
+    });
+    if (!response.ok) throw new Error("model catalog unavailable");
+    const data = await response.json();
+    const ids = new Set((data.data || []).map(model => model.id).filter(Boolean));
+    if (!ids.size) throw new Error("model catalog empty");
+    groqModelsCache = { at: Date.now(), ids };
+    groqModelsFailure = { attempts: 0, until: 0 };
+    return ids;
+  } catch {
+    const attempts = Math.min(groqModelsFailure.attempts + 1, 5);
+    const delay = Math.min(MODELS_BACKOFF_BASE_MS * (2 ** (attempts - 1)), MODELS_BACKOFF_MAX_MS);
+    groqModelsFailure = { attempts, until: Date.now() + delay };
+    return null;
+  }
+}
+
+async function groqSupportedModels() {
+  if (!groqReady()) return null;
+  const now = Date.now();
+  if (groqModelsCache.ids.size && now - groqModelsCache.at < MODELS_CACHE_MS) return groqModelsCache.ids;
+  if (now < groqModelsFailure.until) return null;
+  if (!groqModelsRefresh) {
+    groqModelsRefresh = refreshGroqModels().finally(() => {
+      groqModelsRefresh = null;
+    });
+  }
+  return groqModelsRefresh;
+}
+
+function aiFailure(category, code) {
+  const fallbackCode = AI_ERROR_DEFAULTS[category] || "AI_PROVIDER_ERROR";
+  const safeCode = ALLOWED_AI_ERROR_CODES.has(code) ? code : fallbackCode;
+  const meta = AI_ERROR_META[safeCode];
+  return { category: meta.category, code: safeCode, status: meta.status, message: meta.message };
+}
+
+function groqErrorInfo(status, bodyText) {
+  let providerCode = null;
+  let providerMessage = "";
+  try {
+    const data = JSON.parse(bodyText);
+    providerCode = data?.error?.code || null;
+    providerMessage = String(data?.error?.message || "");
+  } catch {}
+  const signature = `${providerCode || ""} ${providerMessage}`.toLowerCase();
+  if (status === 401 || signature.includes("invalid_api_key") || signature.includes("invalid authorization")) {
+    return aiFailure("authentication", "AUTHENTICATION_FAILED");
+  }
+  if (status === 429 || signature.includes("rate_limit") || signature.includes("quota")) {
+    return aiFailure("rate_limit", "RATE_LIMITED");
+  }
+  if (status === 404 || providerCode === "model_not_found" || providerCode === "model_decommissioned" || providerCode === "model_permission_blocked_org" || providerCode === "model_permission_blocked_project" || signature.includes("model_decommissioned") || signature.includes("model_permission_blocked_org") || signature.includes("model_permission_blocked_project") || signature.includes("does not exist") || signature.includes("do not have access")) {
+    return aiFailure("model", "MODEL_UNAVAILABLE");
+  }
+  if (status === 400 || signature.includes("invalid_request") || signature.includes("image_url") || signature.includes("unsupported")) {
+    return aiFailure("request_format", "REQUEST_REJECTED");
+  }
+  if (status >= 500) return aiFailure("provider", "PROVIDER_UNAVAILABLE");
+  return aiFailure("provider", "AI_PROVIDER_ERROR");
+}
+
+function groqFailure(error) {
+  const info = error?.groq;
+  if (!info) return aiFailure("network", "NETWORK_ERROR");
+  const category = ALLOWED_AI_ERROR_CODES.has(info.code) ? AI_ERROR_META[info.code].category : (Object.prototype.hasOwnProperty.call(AI_ERROR_DEFAULTS, info.category) ? info.category : "provider");
+  return aiFailure(category, ALLOWED_AI_ERROR_CODES.has(info.code) ? info.code : AI_ERROR_DEFAULTS[category]);
+}
+
+function groqErrorResponse(res, error, context) {
+  const info = groqFailure(error);
+  console.error(`${context}: category=${info.category} code=${info.code}`);
+  return res.status(info.status).json({ error: info.message, code: info.code, category: info.category });
+}
+
+async function groqChatCompletion({ model, messages, responseFormat = true, temperature = 0.1 }) {
+  let response;
+  try {
+    response = await fetch(GROQ_CHAT_ENDPOINT, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        temperature,
+        ...(responseFormat ? { response_format: { type: "json_object" } } : {}),
+        messages
+      })
+    });
+  } catch {
+    const error = new Error("AI provider network error");
+    error.groq = aiFailure("network", "NETWORK_ERROR");
+    throw error;
+  }
+  if (!response.ok) {
+    const info = groqErrorInfo(response.status, await response.text());
+    const error = new Error(info.message);
+    error.groq = info;
+    throw error;
+  }
+  let payload;
+  try { payload = await response.json(); } catch (parseError) {
+    const error = new Error("AI provider response error");
+    const jsonSyntaxError = parseError instanceof SyntaxError || parseError?.name === "SyntaxError";
+    error.groq = jsonSyntaxError ? aiFailure("response_format", "INVALID_JSON") : aiFailure("network", "NETWORK_ERROR");
+    throw error;
+  }
+  if (!payload || typeof payload !== "object" || Array.isArray(payload) || !Array.isArray(payload.choices)) {
+    const error = new Error("AI provider returned an invalid response envelope");
+    error.groq = aiFailure("response_format", "INVALID_JSON");
+    throw error;
+  }
+  const content = payload.choices?.[0]?.message?.content;
+  if (!content) {
+    const error = new Error("AI provider returned an empty response");
+    error.groq = aiFailure("provider", "EMPTY_RESPONSE");
+    throw error;
+  }
+  return { content, model: payload.model || model };
+}
+
+function parseGroqJson(content) {
+  try { return extractJson(content); } catch {
+    const error = new Error("AI provider returned invalid JSON");
+    error.groq = aiFailure("response_format", "INVALID_JSON");
+    throw error;
+  }
+}
+
+async function groqChatWithModelFallback({ configured, fallback, messages, responseFormat = true, temperature = 0.1 }) {
+  const supported = await groqSupportedModels();
+  const selectedModel = configuredModel(configured, fallback);
+  let model = selectedModel;
+  if (supported && supported.size && !supported.has(model) && supported.has(fallback)) model = fallback;
+  try {
+    const result = await groqChatCompletion({ model, messages, responseFormat, temperature });
+    return { ...result, fallbackUsed: model !== selectedModel };
+  } catch (error) {
+    const retryableModelError = error.groq?.category === "model" && model !== fallback && (!supported || supported.has(fallback));
+    if (retryableModelError) {
+      const result = await groqChatCompletion({ model: fallback, messages, responseFormat, temperature });
+      return { ...result, fallbackUsed: true };
+    }
+    throw error;
+  }
+}
 
 app.disable("x-powered-by");
 app.use(helmet({
@@ -336,7 +524,9 @@ app.get("/api/session", async (req, res) => {
     user: authenticated ? user : null,
     storage: authenticated ? "neon" : "local",
     authCookiePresent: cookieHeader.includes(NEON_AUTH_SESSION_COOKIE_NAME),
-    sessionDataCookiePresent: cookieHeader.includes(NEON_AUTH_SESSION_DATA_COOKIE_NAME)
+    sessionDataCookiePresent: cookieHeader.includes(NEON_AUTH_SESSION_DATA_COOKIE_NAME),
+    sessionStamp: authenticated ? authSessionStamp(req) : "",
+    sessionStampSupported: true
   });
 });
 
@@ -379,7 +569,7 @@ function normalizeCloudSnapshot(body) {
     return {
       id: UUID_RE.test(String(item.id || "")) ? String(item.id) : randomUUID(),
       title,
-      dueAt: date.toISOString(),
+      due_at: date.toISOString(),
       notified: Boolean(item.notified)
     };
   }).filter(Boolean);
@@ -425,9 +615,84 @@ async function requireNeonUser(req, res) {
   return user;
 }
 
+function authSessionStamp(req) {
+  const cookies = String(extractNeonAuthCookies(req.headers.cookie || ""));
+  const sessionCookie = cookies.split(";").map(part => part.trim()).find(part => part.startsWith(`${NEON_AUTH_SESSION_COOKIE_NAME}=`));
+  const basis = sessionCookie ? sessionCookie.slice(NEON_AUTH_SESSION_COOKIE_NAME.length + 1) : cookies;
+  return basis ? createHash("sha256").update(basis).digest("hex") : "";
+}
+
+function rejectUnboundCloudWrite(req, res, user) {
+  const expectedUserId = typeof req.body?.expectedUserId === "string" ? req.body.expectedUserId : "";
+  const expectedSession = typeof req.body?.expectedSession === "string" ? req.body.expectedSession : "";
+  const sessionStamp = authSessionStamp(req);
+  if (!UUID_RE.test(expectedUserId) || !expectedSession || !sessionStamp) {
+    res.status(409).json({ error: "This browser tab is out of date. Reload VOX to continue cloud saving. Your data is still saved in this browser.", code: "CLIENT_RELOAD_REQUIRED" });
+    return false;
+  }
+  if (expectedUserId !== user.id || expectedSession !== sessionStamp) {
+    res.status(409).json({ error: "Cloud save paused while VOX refreshes your sign-in. Reload VOX data if saving does not resume.", code: "SESSION_MISMATCH" });
+    return false;
+  }
+  return true;
+}
+
 function postgresUnavailable(res, error) {
   console.error("Neon storage error:", error.message);
-  return res.status(503).json({ error: "Neon storage is not ready. Apply the migration in neon/migrations/0001_vox_core.sql and try again." });
+  return res.status(503).json({ error: "Neon storage could not save your changes. Your data is still saved in this browser; try again shortly." });
+}
+
+async function cloudRequestStartedAt(sql) {
+  const rows = await sql`SELECT now() AS started_at`;
+  const value = rows[0]?.started_at;
+  return value ? new Date(value).toISOString() : new Date().toISOString();
+}
+
+const CLEAR_MARKER_GUARD_SQL = `(
+  NOT EXISTS (SELECT 1 FROM public.vox_settings s WHERE s.user_id = $1::uuid)
+  OR COALESCE((SELECT s.prefs->'__voxClear'->>'at' FROM public.vox_settings s WHERE s.user_id = $1::uuid), '') = ''
+  OR (SELECT (s.prefs->'__voxClear'->>'at')::timestamptz FROM public.vox_settings s WHERE s.user_id = $1::uuid) <= $2::timestamptz
+)`;
+const CLEAR_PENDING_STALE_SECONDS = 300;
+
+async function neonTransaction(callback) {
+  const client = new Client({ connectionString: process.env.DATABASE_URL });
+  let inTransaction = false;
+  try {
+    await client.connect();
+    await client.query("BEGIN");
+    inTransaction = true;
+    const result = await callback(client);
+    if (result?.clearPending) {
+      await client.query("ROLLBACK");
+      inTransaction = false;
+      return result;
+    }
+    await client.query("COMMIT");
+    inTransaction = false;
+    return result;
+  } catch (error) {
+    if (inTransaction) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Neon transaction rollback failed:", rollbackError.message);
+      }
+    }
+    throw error;
+  } finally {
+    try {
+      await client.end();
+    } catch (endError) {
+      console.error("Neon client close failed:", endError.message);
+    }
+  }
+}
+
+function publicCloudPrefs(prefs) {
+  if (!prefs || typeof prefs !== "object" || Array.isArray(prefs)) return {};
+  const { __voxClear, ...rest } = prefs;
+  return rest;
 }
 
 app.get("/api/state", async (req, res) => {
@@ -449,12 +714,13 @@ app.get("/api/state", async (req, res) => {
     return res.json({
       ok: true,
       storage: "neon",
+      sessionStampSupported: true,
       user: user,
       state: {
         profile: profileRows[0]
           ? { profile: profileRows[0].profile, displayName: profileRows[0].display_name || "" }
           : { profile: "standard", displayName: "" },
-        settings: settingRows[0]?.prefs || {},
+        settings: publicCloudPrefs(settingRows[0]?.prefs),
         reminders: reminderRows.map(row => ({
           id: String(row.id),
           title: row.title,
@@ -473,38 +739,85 @@ app.get("/api/state", async (req, res) => {
 app.put("/api/state", async (req, res) => {
   const user = await requireNeonUser(req, res);
   if (!user) return;
+  if (!rejectUnboundCloudWrite(req, res, user)) return;
   const snapshot = normalizeCloudSnapshot(req.body);
   try {
     const sql = database();
-    await sql.transaction([
-      sql`INSERT INTO public.vox_profiles (user_id, profile, display_name)
-          VALUES (${user.id}::uuid, ${snapshot.profile.profile}, ${snapshot.profile.displayName})
-          ON CONFLICT (user_id) DO UPDATE SET profile = EXCLUDED.profile, display_name = EXCLUDED.display_name, updated_at = now()`,
-      sql`INSERT INTO public.vox_settings (user_id, prefs)
-          VALUES (${user.id}::uuid, ${JSON.stringify(snapshot.settings)}::jsonb)
-          ON CONFLICT (user_id) DO UPDATE SET prefs = EXCLUDED.prefs, updated_at = now()`,
-      sql`DELETE FROM public.vox_reminders WHERE user_id = ${user.id}::uuid`,
-      snapshot.reminders.length
-        ? sql`INSERT INTO public.vox_reminders (user_id, id, title, due_at, notified)
-              SELECT ${user.id}::uuid, x.id, x.title, x.due_at::timestamptz, x.notified
-              FROM jsonb_to_recordset(${JSON.stringify(snapshot.reminders)}::jsonb)
-                AS x(id uuid, title text, due_at text, notified boolean)`
-        : sql`SELECT 1`,
-      sql`DELETE FROM public.vox_contacts WHERE user_id = ${user.id}::uuid`,
-      snapshot.contacts.length
-        ? sql`INSERT INTO public.vox_contacts (user_id, id, name, phone)
-              SELECT ${user.id}::uuid, x.id, x.name, x.phone
-              FROM jsonb_to_recordset(${JSON.stringify(snapshot.contacts)}::jsonb)
-                AS x(id uuid, name text, phone text)`
-        : sql`SELECT 1`,
-      sql`DELETE FROM public.vox_conversations WHERE user_id = ${user.id}::uuid`,
-      snapshot.conversations.length
-        ? sql`INSERT INTO public.vox_conversations (user_id, workspace, role, content, position)
-              SELECT ${user.id}::uuid, x.workspace, x.role, x.content, x.position
-              FROM jsonb_to_recordset(${JSON.stringify(snapshot.conversations)}::jsonb)
-                AS x(workspace text, role text, content text, position integer)`
-        : sql`SELECT 1`
-    ]);
+    const startedAt = await cloudRequestStartedAt(sql);
+    const guard = CLEAR_MARKER_GUARD_SQL;
+    const result = await neonTransaction(async client => {
+      const [guardRows] = (await client.query(
+        `SELECT prefs->'__voxClear'->>'pending' AS pending,
+                COALESCE((prefs->'__voxClear'->>'at')::timestamptz < now() - ($2::int * interval '1 second'), true) AS stale_pending
+           FROM public.vox_settings WHERE user_id = $1::uuid FOR UPDATE`,
+        [user.id, CLEAR_PENDING_STALE_SECONDS]
+      )).rows;
+      if (guardRows?.pending && !guardRows.stale_pending) return { clearPending: true };
+      if (guardRows?.pending && guardRows.stale_pending) {
+        await client.query(
+          `UPDATE public.vox_settings
+              SET prefs = jsonb_set(prefs, '{__voxClear}', (prefs->'__voxClear') - 'pending'), updated_at = now()
+            WHERE user_id = $1::uuid AND prefs->'__voxClear'->>'pending' = $2::text`,
+          [user.id, guardRows.pending]
+        );
+      }
+      await client.query(
+        `INSERT INTO public.vox_settings (user_id, prefs)
+         VALUES ($1::uuid, '{}'::jsonb)
+         ON CONFLICT (user_id) DO UPDATE SET user_id = EXCLUDED.user_id`,
+        [user.id]
+      );
+      await client.query(
+        `INSERT INTO public.vox_profiles (user_id, profile, display_name)
+         SELECT $1::uuid, $3::text, $4::text
+         WHERE ${guard}
+         ON CONFLICT (user_id) DO UPDATE SET profile = EXCLUDED.profile, display_name = EXCLUDED.display_name, updated_at = now()
+         WHERE ${guard}`,
+        [user.id, startedAt, snapshot.profile.profile, snapshot.profile.displayName]
+      );
+      await client.query(
+        `INSERT INTO public.vox_settings (user_id, prefs)
+         VALUES ($1::uuid, $3::jsonb)
+         ON CONFLICT (user_id) DO UPDATE SET prefs = EXCLUDED.prefs || jsonb_build_object('__voxClear', public.vox_settings.prefs->'__voxClear'), updated_at = now()
+         WHERE ${guard}`,
+        [user.id, startedAt, JSON.stringify(snapshot.settings)]
+      );
+      await client.query(`DELETE FROM public.vox_reminders WHERE user_id = $1::uuid AND ${guard}`, [user.id, startedAt]);
+      if (snapshot.reminders.length) {
+        await client.query(
+          `INSERT INTO public.vox_reminders (user_id, id, title, due_at, notified)
+           SELECT $1::uuid, x.id, x.title, x.due_at::timestamptz, x.notified
+           FROM jsonb_to_recordset($3::jsonb) AS x(id uuid, title text, due_at text, notified boolean)
+           WHERE ${guard}`,
+          [user.id, startedAt, JSON.stringify(snapshot.reminders)]
+        );
+      }
+      await client.query(`DELETE FROM public.vox_contacts WHERE user_id = $1::uuid AND ${guard}`, [user.id, startedAt]);
+      if (snapshot.contacts.length) {
+        await client.query(
+          `INSERT INTO public.vox_contacts (user_id, id, name, phone)
+           SELECT $1::uuid, x.id, x.name, x.phone
+           FROM jsonb_to_recordset($3::jsonb) AS x(id uuid, name text, phone text)
+           WHERE ${guard}`,
+          [user.id, startedAt, JSON.stringify(snapshot.contacts)]
+        );
+      }
+      await client.query(`DELETE FROM public.vox_conversations WHERE user_id = $1::uuid AND ${guard}`, [user.id, startedAt]);
+      if (snapshot.conversations.length) {
+        await client.query(
+          `INSERT INTO public.vox_conversations (user_id, workspace, role, content, position)
+           SELECT $1::uuid, x.workspace, x.role, x.content, x.position
+           FROM jsonb_to_recordset($3::jsonb) AS x(workspace text, role text, content text, position integer)
+           WHERE ${guard}`,
+          [user.id, startedAt, JSON.stringify(snapshot.conversations)]
+        );
+      }
+      const [allowedRows] = (await client.query(`SELECT ${guard} AS allowed`, [user.id, startedAt])).rows;
+      return { allowed: !!allowedRows?.allowed };
+    });
+    if (result?.clearPending || !result?.allowed) {
+      return res.status(409).json({ error: "A cloud clear is still finishing. Reload VOX data before saving again.", code: "CLEAR_IN_PROGRESS" });
+    }
     return res.json({ ok: true, storage: "neon", savedAt: new Date().toISOString() });
   } catch (error) {
     return postgresUnavailable(res, error);
@@ -514,17 +827,55 @@ app.put("/api/state", async (req, res) => {
 app.delete("/api/state", async (req, res) => {
   const user = await requireNeonUser(req, res);
   if (!user) return;
+  if (!rejectUnboundCloudWrite(req, res, user)) return;
+  const clearId = randomUUID();
+  let sql = null;
   try {
-    const sql = database();
-    await sql.transaction([
-      sql`DELETE FROM public.vox_profiles WHERE user_id = ${user.id}::uuid`,
-      sql`DELETE FROM public.vox_settings WHERE user_id = ${user.id}::uuid`,
-      sql`DELETE FROM public.vox_reminders WHERE user_id = ${user.id}::uuid`,
-      sql`DELETE FROM public.vox_contacts WHERE user_id = ${user.id}::uuid`,
-      sql`DELETE FROM public.vox_conversations WHERE user_id = ${user.id}::uuid`
-    ]);
+    sql = database();
+    await sql`INSERT INTO public.vox_settings (user_id, prefs)
+              VALUES (${user.id}::uuid, jsonb_build_object('__voxClear', jsonb_build_object('at', clock_timestamp()::text, 'pending', ${clearId}::text)))
+              ON CONFLICT (user_id) DO UPDATE SET prefs = jsonb_set(
+                COALESCE(public.vox_settings.prefs, '{}'::jsonb),
+                '{__voxClear}',
+                jsonb_build_object(
+                  'at', greatest(clock_timestamp(), (public.vox_settings.prefs->'__voxClear'->>'at')::timestamptz)::text,
+                  'pending', ${clearId}::text
+                )
+              ), updated_at = now()`;
+    const finalization = await neonTransaction(async client => {
+      const markerResult = await client.query(
+        `UPDATE public.vox_settings
+         SET prefs = jsonb_build_object('__voxClear', jsonb_build_object('at', greatest(clock_timestamp(), (prefs->'__voxClear'->>'at')::timestamptz)::text)), updated_at = now()
+         WHERE user_id = $1::uuid AND prefs->'__voxClear'->>'pending' = $2::text
+         RETURNING user_id`,
+        [user.id, clearId]
+      );
+      if (!markerResult.rowCount) return { superseded: true };
+      await client.query(`DELETE FROM public.vox_profiles WHERE user_id = $1::uuid`, [user.id]);
+      await client.query(`DELETE FROM public.vox_reminders WHERE user_id = $1::uuid`, [user.id]);
+      await client.query(`DELETE FROM public.vox_contacts WHERE user_id = $1::uuid`, [user.id]);
+      await client.query(`DELETE FROM public.vox_conversations WHERE user_id = $1::uuid`, [user.id]);
+      return { finalized: true };
+    });
+    if (finalization?.superseded) {
+      return res.status(409).json({ error: "A newer cloud clear superseded this request. No cloud data was deleted by this request.", code: "CLEAR_SUPERSEDED" });
+    }
     return res.json({ ok: true, storage: "neon" });
   } catch (error) {
+    if (sql) {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          await sql`UPDATE public.vox_settings
+                    SET prefs = jsonb_set(prefs, '{__voxClear}', (prefs->'__voxClear') - 'pending'), updated_at = now()
+                    WHERE user_id = ${user.id}::uuid AND prefs->'__voxClear'->>'pending' = ${clearId}::text
+                    RETURNING user_id`;
+          break;
+        } catch (cleanupError) {
+          if (attempt === 2) console.error("Neon clear-marker cleanup failed:", cleanupError.message);
+          else await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
+        }
+      }
+    }
     return postgresUnavailable(res, error);
   }
 });
@@ -560,37 +911,21 @@ app.post("/api/analyze-image", async (req, res) => {
   }
 
   try {
-    const endpoint = "https://api.groq.com/openai/v1/chat/completions";
-    const response = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${process.env.GROQ_API_KEY}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        model: process.env.GROQ_VISION_MODEL || "meta-llama/llama-4-scout-17b-16e-instruct",
-        temperature: 0.1,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: `${TASK_PROMPTS[task]} Respond in ${language} where appropriate, but preserve names, numbers and dates exactly as seen.` },
-          { role: "user", content: [
-            { type: "text", text: `Analyze this image for task: ${task}. Be conservative and explicit about uncertainty.` },
-            { type: "image_url", image_url: { url: image, detail: "high" } }
-          ]}
-        ]
-      })
+    const { content, model, fallbackUsed } = await groqChatWithModelFallback({
+      configured: process.env.GROQ_VISION_MODEL,
+      fallback: DEFAULT_GROQ_VISION_MODEL,
+      responseFormat: false,
+      messages: [
+        { role: "system", content: `${TASK_PROMPTS[task]} Respond in ${language} where appropriate, but preserve names, numbers and dates exactly as seen.` },
+        { role: "user", content: [
+          { type: "text", text: `Analyze this image for task: ${task}. Be conservative and explicit about uncertainty.` },
+          { type: "image_url", image_url: { url: image, detail: "high" } }
+        ]}
+      ]
     });
-    if (!response.ok) {
-      const detail = await response.text();
-      return res.status(502).json({ error: "AI provider request failed.", detail: detail.slice(0, 500) });
-    }
-    const payload = await response.json();
-    const content = payload.choices?.[0]?.message?.content;
-    if (!content) throw new Error("AI provider returned an empty response");
-    return res.json({ ok: true, task, result: extractJson(content) });
+    return res.json({ ok: true, task, model, fallbackUsed, result: parseGroqJson(content) });
   } catch (error) {
-    console.error("Image analysis error:", error.message);
-    return res.status(502).json({ error: "Could not analyze this image. Please try again when the AI service is configured and available." });
+    return groqErrorResponse(res, error, "Image analysis");
   }
 });
 
@@ -650,35 +985,27 @@ async function requestDocumentExplanation({ imageDataUrl, documentText, language
   const lang = VOX_LANGUAGES.has(language) ? language : "English";
   const userContent = imageDataUrl
     ? [
-        { type: "text", text: `Explain this document image. Respond in ${lang} where appropriate, but preserve names, numbers, dates and amounts exactly as printed.` },
+        { type: "text", text: `Explain this document image. Respond in ${lang} where appropriate, but preserve names, numbers, dates and amounts exactly as printed. Return only a JSON object.` },
         { type: "image_url", image_url: { url: imageDataUrl, detail: "high" } }
       ]
     : [{ type: "text", text: `${source === "pdf" ? "Text extracted from a PDF" : "Document text"}:\n\n${documentText}\n\nRespond in ${lang} where appropriate, but preserve names, numbers, dates and amounts exactly as printed.` }];
 
+  const hasImage = Boolean(imageDataUrl);
   try {
-    const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}`, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: process.env.GROQ_VISION_MODEL || "meta-llama/llama-4-scout-17b-16e-instruct",
-        temperature: 0.1,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: `${DOCUMENT_EXPLAINER_PROMPT}\nRespond in ${lang} where appropriate.` },
-          { role: "user", content: userContent }
-        ]
-      })
+    const { content, model, fallbackUsed } = await groqChatWithModelFallback({
+      configured: hasImage ? process.env.GROQ_VISION_MODEL : process.env.GROQ_CHAT_MODEL,
+      fallback: hasImage ? DEFAULT_GROQ_VISION_MODEL : DEFAULT_GROQ_CHAT_MODEL,
+      responseFormat: !hasImage,
+      messages: [
+        { role: "system", content: `${DOCUMENT_EXPLAINER_PROMPT}\nRespond in ${lang} where appropriate.` },
+        { role: "user", content: userContent }
+      ]
     });
-    if (!response.ok) {
-      return { status: response.status === 429 ? 429 : 502, error: response.status === 429 ? "VOX has reached the AI usage limit. Try again later." : "AI document analysis failed. Check the server model configuration and try again." };
-    }
-    const payload = await response.json();
-    const content = payload.choices?.[0]?.message?.content;
-    if (!content) throw new Error("AI provider returned an empty response");
-    return { ok: true, source, result: normalizeDocumentExplanation(extractJson(content)) };
+    return { ok: true, source, model, fallbackUsed, result: normalizeDocumentExplanation(parseGroqJson(content)) };
   } catch (error) {
-    console.error("Document explainer:", error.message);
-    return { status: 502, error: "VOX could not explain this document right now. Please try again or check the original document." };
+    const info = groqFailure(error);
+    console.error(`Document explainer: category=${info.category} code=${info.code}`);
+    return { status: info.status, error: info.message, code: info.code, category: info.category };
   }
 }
 
@@ -716,7 +1043,7 @@ app.post("/api/explain-document", async (req, res) => {
     language,
     source: imageDataUrl ? "image" : "text"
   });
-  if (explained.error) return res.status(explained.status).json({ error: explained.error });
+  if (explained.error) return res.status(explained.status).json({ error: explained.error, code: explained.code, category: explained.category });
   return res.json(explained);
 });
 
@@ -758,7 +1085,7 @@ app.post("/api/explain-pdf", async (req, res) => {
   }
 
   const explained = await requestDocumentExplanation({ documentText: extractedText, language, source: "pdf" });
-  if (explained.error) return res.status(explained.status).json({ error: explained.error });
+  if (explained.error) return res.status(explained.status).json({ error: explained.error, code: explained.code, category: explained.category });
   return res.json({ ...explained, pages: pageCount });
 });
 
@@ -783,26 +1110,24 @@ async function callGroqChat({ message, language = "English", history = [], works
     ? history.slice(-8).filter(m => m && ["user", "assistant"].includes(m.role) && typeof m.content === "string")
       .map(m => ({ role: m.role, content: m.content.slice(0, 3000) }))
     : [];
-  const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
-    method: "POST",
-    headers: { Authorization: `Bearer ${process.env.GROQ_API_KEY}`, "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model: process.env.GROQ_CHAT_MODEL || "openai/gpt-oss-20b",
+  try {
+    const { content, model, fallbackUsed } = await groqChatWithModelFallback({
+      configured: process.env.GROQ_CHAT_MODEL,
+      fallback: DEFAULT_GROQ_CHAT_MODEL,
+      responseFormat: false,
       temperature: 0.2,
       messages: [
         { role: "system", content: `${WORKSPACE_PROMPTS[workspace] || WORKSPACE_PROMPTS.general}\nVOX base rules: ${VOX_SYSTEM}\nRespond in ${lang}.` },
         ...safeHistory,
         { role: "user", content: message.trim().slice(0, 6000) }
       ]
-    })
-  });
-  if (!response.ok) {
-    return { status: response.status === 429 ? 429 : 502, error: response.status === 429 ? "VOX has reached the AI usage limit. Try again later." : "Groq chat request failed. Check the server model configuration." };
+    });
+    return { ok: true, answer: content, model, fallbackUsed };
+  } catch (error) {
+    const info = groqFailure(error);
+    console.error(`Groq chat: category=${info.category} code=${info.code}`);
+    return { status: info.status, error: info.message, code: info.code, category: info.category };
   }
-  const data = await response.json();
-  const answer = data.choices?.[0]?.message?.content;
-  if (!answer) throw new Error("Empty Groq response");
-  return { ok: true, answer, model: data.model };
 }
 
 function validateChatRequest(req, res) {
@@ -824,7 +1149,7 @@ app.post("/api/chat", async (req, res) => {
   const workspace = Object.hasOwn(WORKSPACE_PROMPTS, req.body?.workspace) ? req.body.workspace : "general";
   try {
     const answer = await callGroqChat({ ...request, workspace });
-    if (answer.error) return res.status(answer.status).json({ error: answer.error });
+    if (answer.error) return res.status(answer.status).json({ error: answer.error, code: answer.code, category: answer.category });
     return res.json(answer);
   } catch (error) {
     console.error("Groq chat:", error.message);
@@ -840,7 +1165,7 @@ app.post("/api/assistant", async (req, res) => {
   const routedBy = Object.hasOwn(WORKSPACE_PROMPTS, requested) ? "explicit" : "keywords";
   try {
     const answer = await callGroqChat({ ...request, workspace });
-    if (answer.error) return res.status(answer.status).json({ error: answer.error });
+    if (answer.error) return res.status(answer.status).json({ error: answer.error, code: answer.code, category: answer.category });
     return res.json({ ...answer, workspace, routedBy });
   } catch (error) {
     console.error("Groq assistant:", error.message);
