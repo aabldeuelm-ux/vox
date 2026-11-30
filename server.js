@@ -768,7 +768,7 @@ app.delete("/api/state", async (req, res) => {
           VALUES (${user.id}::uuid, '{}'::jsonb)
           ON CONFLICT (user_id) DO UPDATE SET user_id = EXCLUDED.user_id`,
       txn`UPDATE public.vox_settings
-          SET prefs = jsonb_build_object('__voxClear', jsonb_build_object('at', greatest(clock_timestamp(), (prefs->'__voxClear'->>'at')::timestamptz))::text), updated_at = now()
+          SET prefs = jsonb_build_object('__voxClear', jsonb_build_object('at', greatest(clock_timestamp(), (prefs->'__voxClear'->>'at')::timestamptz)::text)), updated_at = now()
           WHERE user_id = ${user.id}::uuid`,
       txn`DELETE FROM public.vox_profiles WHERE user_id = ${user.id}::uuid`,
       txn`DELETE FROM public.vox_reminders WHERE user_id = ${user.id}::uuid`,
