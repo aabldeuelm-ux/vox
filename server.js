@@ -520,7 +520,8 @@ app.get("/api/session", async (req, res) => {
     storage: authenticated ? "neon" : "local",
     authCookiePresent: cookieHeader.includes(NEON_AUTH_SESSION_COOKIE_NAME),
     sessionDataCookiePresent: cookieHeader.includes(NEON_AUTH_SESSION_DATA_COOKIE_NAME),
-    sessionStamp: authenticated ? authSessionStamp(req) : ""
+    sessionStamp: authenticated ? authSessionStamp(req) : "",
+    sessionStampSupported: true
   });
 });
 
@@ -640,6 +641,7 @@ app.get("/api/state", async (req, res) => {
     return res.json({
       ok: true,
       storage: "neon",
+      sessionStampSupported: true,
       user: user,
       state: {
         profile: profileRows[0]
@@ -667,8 +669,11 @@ app.put("/api/state", async (req, res) => {
   const expectedUserId = typeof req.body?.expectedUserId === "string" ? req.body.expectedUserId : "";
   const expectedSession = typeof req.body?.expectedSession === "string" ? req.body.expectedSession : "";
   const sessionStamp = authSessionStamp(req);
-  if (!UUID_RE.test(expectedUserId) || expectedUserId !== user.id || !expectedSession || !sessionStamp || expectedSession !== sessionStamp) {
-    return res.status(409).json({ error: "Cloud save skipped because the account or sign-in changed. Reload VOX data before saving.", code: "SESSION_MISMATCH" });
+  if (!UUID_RE.test(expectedUserId) || !expectedSession || !sessionStamp) {
+    return res.status(409).json({ error: "This browser tab is out of date. Reload VOX to continue cloud saving. Your data is still saved in this browser.", code: "CLIENT_RELOAD_REQUIRED" });
+  }
+  if (expectedUserId !== user.id || expectedSession !== sessionStamp) {
+    return res.status(409).json({ error: "Cloud save paused while VOX refreshes your sign-in. Reload VOX data if saving does not resume.", code: "SESSION_MISMATCH" });
   }
   const snapshot = normalizeCloudSnapshot(req.body);
   try {
