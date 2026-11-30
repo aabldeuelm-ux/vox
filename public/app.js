@@ -227,7 +227,7 @@ Object.entries(CHAT_CONFIG).forEach(([configKey,cfg])=>{
   else if($(cfg.send))$(cfg.send).onclick=submit;
   $(cfg.input).addEventListener('keydown',e=>{if(e.isComposing)return;if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();submit()}});
   $(cfg.clear).onclick=()=>clearWorkspaceHistory(configKey);
-  if(cfg.clearInput&&$(cfg.clearInput))$(cfg.clearInput).onclick=()=>{const input=$(cfg.input);if(input){input.value='';input.focus()}setFormStatus(configKey,'Input cleared.','success')};
+  if(cfg.clearInput&&$(cfg.clearInput))$(cfg.clearInput).onclick=()=>{const input=$(cfg.input);if(input){input.value='';input.focus()}setFormStatus(configKey,'Input cleared.','success');deliverPendingTranscripts(cfg.historyKey||cfg.workspace)};
   $(cfg.start).onclick=()=>startSpeech(configKey);
   $(cfg.record).onclick=()=>startRecording(configKey);
   $(cfg.stop).onclick=()=>stopVoice(configKey);
