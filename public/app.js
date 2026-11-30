@@ -52,8 +52,23 @@ function setLastRepliesForHistory(historyKey,value){Object.entries(CHAT_CONFIG).
 function invalidateHistory(historyKey){state.historyClearOwner=null;delete state.pendingTranscripts[historyKey];const hadPendingReply=!!state.chatControllers[historyKey];state.chatControllers[historyKey]?.abort();delete state.chatControllers[historyKey];state.chatBusy[historyKey]=false;state.historyGenerations[historyKey]=(state.historyGenerations[historyKey]||0)+1;setChatBusyUi(historyKey,false);setLastRepliesForHistory(historyKey,'');setFormStatusForHistory(historyKey,'','idle');const speechHere=!!(recognitionActive&&(activeVoiceSession?.historyKey===historyKey||(!activeVoiceSession&&currentHistoryKey(activeVoiceWorkspace)===historyKey))),recordingHere=!!(state.recorder&&(state.recorder.state==='recording'||state.recorder.state==='paused')&&activeRecordingHistoryKey===historyKey);if(hadPendingReply&&!speechHere&&!recordingHere)setVoiceStateForHistory(historyKey,'VOX is ready','Choose how you want to communicate.')}
 function setFormStatus(configKey,message,stateName='idle'){const cfg=cfgFor(configKey),el=cfg.formStatus&&$(cfg.formStatus);if(!el)return;el.textContent=message;el.dataset.state=stateName}
 function setFormStatusForHistory(historyKey,message,stateName='idle'){Object.entries(CHAT_CONFIG).forEach(([key,cfg])=>{if(currentHistoryKey(key)===historyKey)setFormStatus(key,message,stateName)})}
+function deliverPendingTranscripts(historyKey){
+  const queued=state.pendingTranscripts[historyKey];
+  if(!queued?.length||state.chatBusy[historyKey])return;
+  for(let i=0;i<queued.length;i++){
+    const item=queued[i],cfg=cfgFor(item.workspace||'general'),input=$(cfg.input);
+    if(!input)continue;
+    if(input.value.trim())return;
+    input.value=item.text;queued.splice(i,1);
+    setVoiceState(item.workspace||'general','Transcript ready','Your transcript is in the message box. Review it before sending.');
+    setFormStatus(item.workspace||'general','Your transcript is ready in the message box.','success');
+    if(!queued.length)delete state.pendingTranscripts[historyKey];
+    return;
+  }
+}
 function friendlyAiError(error){switch(error?.category){case'authentication':return'The server AI key needs attention.';case'rate_limit':return'The AI usage limit was reached. Try again shortly.';case'model':return'The AI model is unavailable. VOX will use a supported model when possible.';case'network':return'VOX could not reach the AI service. Check the server connection.';case'request_format':return'The AI provider rejected the request format.';case'response_format':return'The AI reply could not be read. Try again.';default:return error?.message||'The AI service is unavailable.'}}
 function setVoiceState(workspace,status,hint){const cfg=cfgFor(workspace),statusEl=$(cfg.status),hintEl=$(cfg.hint);if(statusEl)statusEl.textContent=status;if(hintEl&&hint)hintEl.textContent=hint}
+Object.values(CHAT_CONFIG).forEach(cfg=>{const input=$(cfg.input);if(input)input.addEventListener('input',()=>{if(!input.value.trim())deliverPendingTranscripts(cfg.historyKey||cfg.workspace)})});
 function addChatBubble(selector,role,text){const log=$(selector);if(!log)return;const b=document.createElement('div');b.className=`bubble ${role}`;const strong=document.createElement('b');strong.textContent=role==='assistant'?'VOX':'YOU';const p=document.createElement('p');p.textContent=text;b.append(strong,p);log.append(b);log.scrollTop=log.scrollHeight}
 function historyFor(configKey){const key=currentHistoryKey(configKey);if(!state.histories[key]||!Array.isArray(state.histories[key]))state.histories[key]=[];return state.histories[key]}
 function saveHistories({sync=true}={}){const saved=safeWrite('vox.history',state.histories);if(sync)scheduleCloudSync();return saved}
@@ -94,15 +109,7 @@ async function sendWorkspaceMessage(configKey='general'){
       delete state.chatControllers[historyKey];
       state.chatBusy[historyKey]=false;
       setChatBusyUi(historyKey,false);
-      const pendingTranscript=state.pendingTranscripts[historyKey];
-      if(pendingTranscript){
-        const input=$(cfgFor(Object.keys(CHAT_CONFIG).find(key=>currentHistoryKey(key)===historyKey)||'general').input);
-        if(input&&!input.value.trim()){
-          input.value=pendingTranscript;
-          setFormStatusForHistory(historyKey,'Your transcript is ready in the message box.','success');
-        }
-        delete state.pendingTranscripts[historyKey];
-      }
+      deliverPendingTranscripts(historyKey);
     }
   }
 }
@@ -190,7 +197,7 @@ async function startRecording(workspace='general'){
         if(transcriptionStale()){setVoiceState(recordingWorkspace,'Transcript discarded','The conversation changed while transcribing. Please try again.');toast('The transcript was discarded because the conversation changed.');return}
         const transcript=d.text||'';
         if(transcript.trim()&&state.chatBusy[recordingKey]){
-          state.pendingTranscripts[recordingKey]=transcript;
+          (state.pendingTranscripts[recordingKey]??=[]).push({workspace:recordingWorkspace,text:transcript});
           const note='A reply is already in progress. Your transcript is saved.';
           setVoiceState(recordingWorkspace,'Transcript saved',note);setFormStatus(recordingWorkspace,note,'loading');toast(note);return;
         }

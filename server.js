@@ -706,49 +706,51 @@ app.put("/api/state", async (req, res) => {
   try {
     const sql = database();
     const startedAt = await cloudRequestStartedAt(sql);
-    const results = await sql.transaction(txn => {
+    const result = await sql.transaction(async txn => {
+      const [guardRows] = await txn`SELECT prefs->'__voxClear'->>'pending' AS pending
+                                    FROM public.vox_settings WHERE user_id = ${user.id}::uuid FOR UPDATE`;
+      if (guardRows?.pending) return { clearPending: true };
       const allowed = clearMarkerGuard(txn, user.id, startedAt);
-      return [
-        txn`INSERT INTO public.vox_settings (user_id, prefs)
-            VALUES (${user.id}::uuid, '{}'::jsonb)
-            ON CONFLICT (user_id) DO UPDATE SET user_id = EXCLUDED.user_id`,
-        txn`INSERT INTO public.vox_profiles (user_id, profile, display_name)
-            SELECT ${user.id}::uuid, ${snapshot.profile.profile}, ${snapshot.profile.displayName}
-            WHERE ${allowed}
-            ON CONFLICT (user_id) DO UPDATE SET profile = EXCLUDED.profile, display_name = EXCLUDED.display_name, updated_at = now()
-            WHERE ${allowed}`,
-        txn`INSERT INTO public.vox_settings (user_id, prefs)
-            VALUES (${user.id}::uuid, ${JSON.stringify(snapshot.settings)}::jsonb)
-            ON CONFLICT (user_id) DO UPDATE SET prefs = EXCLUDED.prefs || jsonb_build_object('__voxClear', public.vox_settings.prefs->'__voxClear'), updated_at = now()
-            WHERE ${allowed}`,
-        txn`DELETE FROM public.vox_reminders WHERE user_id = ${user.id}::uuid AND ${allowed}`,
-        snapshot.reminders.length
-          ? txn`INSERT INTO public.vox_reminders (user_id, id, title, due_at, notified)
-                SELECT ${user.id}::uuid, x.id, x.title, x.due_at::timestamptz, x.notified
-                FROM jsonb_to_recordset(${JSON.stringify(snapshot.reminders)}::jsonb)
-                  AS x(id uuid, title text, due_at text, notified boolean)
-                WHERE ${allowed}`
-          : txn`SELECT 1`,
-        txn`DELETE FROM public.vox_contacts WHERE user_id = ${user.id}::uuid AND ${allowed}`,
-        snapshot.contacts.length
-          ? txn`INSERT INTO public.vox_contacts (user_id, id, name, phone)
-                SELECT ${user.id}::uuid, x.id, x.name, x.phone
-                FROM jsonb_to_recordset(${JSON.stringify(snapshot.contacts)}::jsonb)
-                  AS x(id uuid, name text, phone text)
-                WHERE ${allowed}`
-          : txn`SELECT 1`,
-        txn`DELETE FROM public.vox_conversations WHERE user_id = ${user.id}::uuid AND ${allowed}`,
-        snapshot.conversations.length
-          ? txn`INSERT INTO public.vox_conversations (user_id, workspace, role, content, position)
-                SELECT ${user.id}::uuid, x.workspace, x.role, x.content, x.position
-                FROM jsonb_to_recordset(${JSON.stringify(snapshot.conversations)}::jsonb)
-                  AS x(workspace text, role text, content text, position integer)
-                WHERE ${allowed}`
-          : txn`SELECT 1`,
-        txn`SELECT ${allowed} AS allowed`
-      ];
+      await txn`INSERT INTO public.vox_settings (user_id, prefs)
+                VALUES (${user.id}::uuid, '{}'::jsonb)
+                ON CONFLICT (user_id) DO UPDATE SET user_id = EXCLUDED.user_id`;
+      await txn`INSERT INTO public.vox_profiles (user_id, profile, display_name)
+                SELECT ${user.id}::uuid, ${snapshot.profile.profile}, ${snapshot.profile.displayName}
+                WHERE ${allowed}
+                ON CONFLICT (user_id) DO UPDATE SET profile = EXCLUDED.profile, display_name = EXCLUDED.display_name, updated_at = now()
+                WHERE ${allowed}`;
+      await txn`INSERT INTO public.vox_settings (user_id, prefs)
+                VALUES (${user.id}::uuid, ${JSON.stringify(snapshot.settings)}::jsonb)
+                ON CONFLICT (user_id) DO UPDATE SET prefs = EXCLUDED.prefs || jsonb_build_object('__voxClear', public.vox_settings.prefs->'__voxClear'), updated_at = now()
+                WHERE ${allowed}`;
+      await txn`DELETE FROM public.vox_reminders WHERE user_id = ${user.id}::uuid AND ${allowed}`;
+      if (snapshot.reminders.length) {
+        await txn`INSERT INTO public.vox_reminders (user_id, id, title, due_at, notified)
+                  SELECT ${user.id}::uuid, x.id, x.title, x.due_at::timestamptz, x.notified
+                  FROM jsonb_to_recordset(${JSON.stringify(snapshot.reminders)}::jsonb)
+                    AS x(id uuid, title text, due_at text, notified boolean)
+                  WHERE ${allowed}`;
+      }
+      await txn`DELETE FROM public.vox_contacts WHERE user_id = ${user.id}::uuid AND ${allowed}`;
+      if (snapshot.contacts.length) {
+        await txn`INSERT INTO public.vox_contacts (user_id, id, name, phone)
+                  SELECT ${user.id}::uuid, x.id, x.name, x.phone
+                  FROM jsonb_to_recordset(${JSON.stringify(snapshot.contacts)}::jsonb)
+                    AS x(id uuid, name text, phone text)
+                  WHERE ${allowed}`;
+      }
+      await txn`DELETE FROM public.vox_conversations WHERE user_id = ${user.id}::uuid AND ${allowed}`;
+      if (snapshot.conversations.length) {
+        await txn`INSERT INTO public.vox_conversations (user_id, workspace, role, content, position)
+                  SELECT ${user.id}::uuid, x.workspace, x.role, x.content, x.position
+                  FROM jsonb_to_recordset(${JSON.stringify(snapshot.conversations)}::jsonb)
+                    AS x(workspace text, role text, content text, position integer)
+                  WHERE ${allowed}`;
+      }
+      const [allowedRows] = await txn`SELECT ${allowed} AS allowed`;
+      return { allowed: !!allowedRows?.allowed };
     });
-    if (!results.at(-1)?.[0]?.allowed) {
+    if (result.clearPending || !result.allowed) {
       return res.status(409).json({ error: "A cloud clear is still finishing. Reload VOX data before saving again.", code: "CLEAR_IN_PROGRESS" });
     }
     return res.json({ ok: true, storage: "neon", savedAt: new Date().toISOString() });
@@ -761,22 +763,42 @@ app.delete("/api/state", async (req, res) => {
   const user = await requireNeonUser(req, res);
   if (!user) return;
   if (!rejectUnboundCloudWrite(req, res, user)) return;
+  const clearId = randomUUID();
+  let markerSet = false;
+  let sql = null;
   try {
-    const sql = database();
-    await sql.transaction(txn => [
-      txn`INSERT INTO public.vox_settings (user_id, prefs)
-          VALUES (${user.id}::uuid, '{}'::jsonb)
-          ON CONFLICT (user_id) DO UPDATE SET user_id = EXCLUDED.user_id`,
-      txn`UPDATE public.vox_settings
-          SET prefs = jsonb_build_object('__voxClear', jsonb_build_object('at', greatest(clock_timestamp(), (prefs->'__voxClear'->>'at')::timestamptz)::text)), updated_at = now()
-          WHERE user_id = ${user.id}::uuid`,
-      txn`DELETE FROM public.vox_profiles WHERE user_id = ${user.id}::uuid`,
-      txn`DELETE FROM public.vox_reminders WHERE user_id = ${user.id}::uuid`,
-      txn`DELETE FROM public.vox_contacts WHERE user_id = ${user.id}::uuid`,
-      txn`DELETE FROM public.vox_conversations WHERE user_id = ${user.id}::uuid`
-    ]);
+    sql = database();
+    await sql`INSERT INTO public.vox_settings (user_id, prefs)
+              VALUES (${user.id}::uuid, jsonb_build_object('__voxClear', jsonb_build_object('at', clock_timestamp()::text, 'pending', ${clearId}::text)))
+              ON CONFLICT (user_id) DO UPDATE SET prefs = jsonb_set(
+                COALESCE(public.vox_settings.prefs, '{}'::jsonb),
+                '{__voxClear}',
+                jsonb_build_object(
+                  'at', greatest(clock_timestamp(), (public.vox_settings.prefs->'__voxClear'->>'at')::timestamptz)::text,
+                  'pending', ${clearId}::text
+                )
+              ), updated_at = now()`;
+    markerSet = true;
+    await sql.transaction(async txn => {
+      await txn`UPDATE public.vox_settings
+                SET prefs = jsonb_build_object('__voxClear', jsonb_build_object('at', greatest(clock_timestamp(), (prefs->'__voxClear'->>'at')::timestamptz)::text)), updated_at = now()
+                WHERE user_id = ${user.id}::uuid AND prefs->'__voxClear'->>'pending' = ${clearId}::text`;
+      await txn`DELETE FROM public.vox_profiles WHERE user_id = ${user.id}::uuid`;
+      await txn`DELETE FROM public.vox_reminders WHERE user_id = ${user.id}::uuid`;
+      await txn`DELETE FROM public.vox_contacts WHERE user_id = ${user.id}::uuid`;
+      await txn`DELETE FROM public.vox_conversations WHERE user_id = ${user.id}::uuid`;
+    });
     return res.json({ ok: true, storage: "neon" });
   } catch (error) {
+    if (markerSet) {
+      try {
+        await sql`UPDATE public.vox_settings
+                  SET prefs = jsonb_set(prefs, '{__voxClear}', (prefs->'__voxClear') - 'pending'), updated_at = now()
+                  WHERE user_id = ${user.id}::uuid AND prefs->'__voxClear'->>'pending' = ${clearId}::text`;
+      } catch (cleanupError) {
+        console.error("Neon clear-marker cleanup failed:", cleanupError.message);
+      }
+    }
     return postgresUnavailable(res, error);
   }
 });
